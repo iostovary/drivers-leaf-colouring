@@ -1,0 +1,50 @@
+project:
+  type: book
+
+book:
+  title: "Multiple environmental drivers jointly shape the timing of autumn leaf colouring in temperate trees"
+  author: "Isabella Ostovary"
+  date: today
+  chapters:
+  - part: "Preface"
+    chapters:  
+      - index.qmd
+  - part: "Methods"
+    chapters:
+      - 1_temperature.qmd
+      - 4_reference_and_global_models.qmd
+  - part: "Results"
+    chapters:
+      - 5_results_FS_leaf_colouring.qmd
+      - 5_results_LD_leaf_colouring.qmd
+      - 5_results_TC_leaf_colouring.qmd
+      - 6_species_comparison_leaf_colouring.qmd
+format:
+  html:
+    page-layout: full
+    code-fold: true
+    code-line-numbers: true
+    code-summary: "Show the code"
+    code-overflow: wrap
+    theme: minty
+    highlight-style: espresso
+    code-folding: hide
+    fig-width: 8
+    fig-height: 4
+    grid: 
+      body-width: 1100px
+    toc: true
+    toc-depth: 3
+    toc-location: right
+    toc-float:
+     collapsed: false
+     number-sections: true
+    include-in-header:
+      text: <script type="text/javascript" src="C:/Users/iostovary/Documents/Data/00_helpers/zoom.js"></script>
+editor: visual
+
+execute:
+    echo: false
+    warning: false
+    message: false
+    freeze: false

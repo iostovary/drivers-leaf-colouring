@@ -1,0 +1,728 @@
+---
+output: html_document
+editor_options: 
+  chunk_output_type: inline
+execute:
+    freeze: false
+---
+
+# Species comparison
+
+```{r source, include=FALSE}
+location <- paste0(getwd())
+source(paste0("00_helpers/setup.R")) #common libraries and custom functions
+source(paste0("00_helpers/species_and_phases.R"))
+
+lib_results <- c(
+  "ggeffects",
+  "nlme",
+  "cowplot",
+  "ggtext",
+  "glue"
+  )
+package_fun(lib_results, "results2")
+
+#type <- "con"
+```
+
+```{r load-table, include=FALSE}
+coeff_table <- list.files(path = paste0(location, "/01_own_data/output_data"),
+                     pattern = "^table.*\\.csv$",
+                     full.names = TRUE) %>%
+  setNames(nm = sapply(basename(.), function(x) {
+    parts <- unlist(strsplit(x, "_"))
+    paste(parts[1:2], collapse = "_")
+  })) %>%
+  lapply(read.csv) %>% 
+  bind_rows() %>%
+  unite("GROUP", model_name, SPECIES, sep="_", remove=FALSE) # %>%
+#  filter(str_detect(model_name, paste0(type)))
+```
+
+```{r load-augment}
+augment <- list.files(path = paste0(location, "/01_own_data/output_data"),
+                     pattern = "^augment.*\\.rds$",
+                     full.names = TRUE) %>%
+  setNames(nm = sapply(basename(.), function(x) {
+    parts <- unlist(strsplit(x, "_"))
+    paste(parts[1:2], collapse = "_")
+  })) %>%
+  lapply(readRDS) %>% 
+  bind_rows() %>% 
+  unite("GROUP", model_name, SPECIES_SHORT, sep="_", remove=FALSE) # %>%
+#  filter(str_detect(model_name, paste0(type)))
+```
+
+```{r load-data}
+data_unscaled <- list.files(path = paste0(location, "/01_own_data/"),
+                     pattern = "^data_unscaled.*\\.rds$",
+                     full.names = TRUE) %>%
+  setNames(nm = sapply(basename(.), function(x) {
+    parts <- unlist(strsplit(x, "_"))
+    paste(parts[1:2], collapse = "_")
+  })) %>%
+  lapply(readRDS) %>% 
+  bind_rows()
+```
+
+```{r load-selection-parameters}
+selection_parameters <- list.files(path = paste0(location, "/01_own_data/output_data"),
+                     pattern = "^selection_parameters.*\\.rds$",
+                     full.names = TRUE) %>%
+  lapply(readRDS) %>% 
+  bind_rows() # %>% 
+  #filter(model_name %like% "con")
+```
+
+```{r load-variations-summary}
+con_var <- list.files(path = paste0(location, "/01_own_data/output_data"),
+                      pattern = "^con_variations_.*\\.rds$",
+                      full.names = TRUE) %>%
+  setNames(nm = sapply(basename(.), function(x) {
+    parts <- unlist(strsplit(x, "_"))
+    paste(parts[3:3], collapse = "_")
+  })) %>%
+  lapply(readRDS) %>% 
+  bind_rows()
+```
+
+```{r load-weights}
+weights_raw <- list.files(path = paste0(location, "/01_own_data/output_data"),
+                     pattern = "^weights_.*\\.rds$",
+                     full.names = TRUE) %>%
+  setNames(nm = sapply(basename(.), function(x) {
+    parts <- unlist(strsplit(x, "_"))
+    paste(parts[1:2], collapse = "_")
+  })) %>%
+  lapply(readRDS) %>% 
+  bind_rows() # %>%
+#  filter(str_detect(MODEL, paste0(type)))
+```
+
+```{r format-heatmap-input}
+heat_input <- coeff_table %>%
+  select(SPECIES, label, term, estimate, model_name, p.value) %>%
+  filter(term !="(Intercept)",
+         !term %like% "sd_",
+         !term %like% "cor") %>%
+  mutate(p.value = round(p.value, 2))
+```
+
+```{r heat-plot-fun}
+heat_fun <- function(data, filter_string){
+  data_filtered <- data %>% filter(str_detect(model_name, filter_string))
+  
+ggplot(data_filtered, aes(x = model_name, y = label, fill = estimate > 0)) +
+  geom_tile() +
+  scale_fill_manual(values = c("TRUE" = "#FFA07A", "FALSE" = "#BFEFFF"), 
+                    labels = c("FALSE" = "delaying", "TRUE" = "advancing"), 
+                    name = "Effect", 
+                    na.value = NA) + # use this if coefficient size is not interpretable
+  # scale_fill_gradient2(low = "#009ACD", mid = "grey", high = "#EE7600", midpoint = 0, limit = c(min(data_filtered$estimate), max(data_filtered$estimate)), na.value = NA) + # use this if you want the gradient to reflect coefficient size
+  geom_tile(data = subset(data_filtered, p.value < 0.05), color = "#6E6E6E", linewidth = 0.5, fill = NA) +
+  facet_wrap(~SPECIES, scales = "fixed", ncol = 4) +
+  xlab("Model") +
+  ylab("Parameter") +
+  theme_report(angle = 90, legend.position = "top")
+
+}
+```
+
+```{r coeff-plot-fun}
+coeff_fun <- function(data, filter_string, facet, rows) {
+  filtered_data <- data %>%
+    filter(
+      !term %like% "sd",
+      !term %like% "cor",
+      !term %like% "Intercept",
+      str_detect(model_name, filter_string)
+    ) %>%
+    arrange(term) %>%
+    mutate(
+      term = factor(term, levels = unique(term)),
+      label = factor(label, levels = unique(label)),
+      significance = factor(ifelse(p.value < 0.05, "significant", "not significant"), 
+                            levels = c("significant", "not significant"))
+    )
+  
+  ggplot(filtered_data, aes(x = estimate, y = label)) +
+    geom_vline(xintercept = 0, linetype = "dashed", size = 1, colour = "grey") +
+    geom_pointrange(aes(xmin = conf.low, xmax = conf.high, colour=significance), 
+                    position=position_jitter(width=0.4), shape=21) +
+    scale_colour_manual(values = c("significant" = "#008B00", "not significant" = "grey")) +
+    guides(colour = guide_legend(title = NULL)) +
+    facet_wrap(as.formula(paste0("~", facet)), scales = "free_x", nrow = rows) +
+    ylab("") +
+    xlab("Estimate") +
+    theme(panel.border = element_rect(color = "grey", fill = NA, size = 0.4)) +
+    theme_report(legend.position = "top", angle = 90)
+}
+```
+
+
+### Global models
+
+```{r tbl-variations}
+#| tbl-cap: Number of conservative model variations with delta cAIC < 4 and < 2.
+
+table <- con_var %>%
+  datatable(rownames = FALSE, filter = 'top', options = list(scrollX = TRUE, pageLength = 10), colnames = c("Species", "sum Δ cAIC < 4" , "sum Δ cAIC < 2" , "max 𝓌ᵢ Δ cAIC < 4", "max 𝓌ᵢ Δ cAIC < 2"))
+table
+```
+
+```{r fig-weights, fig.height = 9, fig.width = 9, fig.cap="Parameter weights of conservative models with delta cAIC < 4 (D4) and < 2 (D2)."}
+weights <- weights_raw %>%
+  mutate(SPECIES = case_when(
+             model_id %like% "FS" ~ "Fagus",
+             model_id %like% "LD" ~ "Larix",
+             model_id %like% "TC" ~ "Tilia",
+             TRUE ~ model_id),
+         # Arrange by `category` first, then `term`
+         PARAMETER = factor(PARAMETER, levels = unique(PARAMETER[order(category, PARAMETER)]))) %>%
+  select(-model_id) %>%
+  mutate(WEIGHT = case_when(WEIGHT < 0.5 ~ NA_real_,
+                            TRUE ~WEIGHT))
+
+ggplot(weights, aes(x = MODEL, y = PARAMETER_ABBR, fill = WEIGHT)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "white", mid = "grey", high = "#9CB51D", midpoint = 0.8, limit = c(0, 1), na.value = NA) +
+  geom_text(aes(label = round(WEIGHT, 2)), size = 3, vjust = 0, colour = "#4F4F4F") +
+  xlab("Family") +
+  ylab("Parameter") +
+  facet_wrap(~ DELTA + SPECIES, scales = "fixed", ncol = 3) +
+  theme_report() +
+  theme(axis.text.x = element_text(hjust = 0.5))
+```
+
+
+
+### Best models
+
+
+```{r fig-model-heatmap-best, fig.width=15, fig.height=8, fig.cap="Overview of parameter effects across best models. Framed sections represent significant p-values."}
+heat_fun(heat_input, "best")
+```
+
+### Parsimonious models
+
+
+```{r fig-model-heatmap-parsimonious, fig.width=15, fig.height=8, fig.cap="Overview of parameter effects across parsimonious models. Framed sections represent significant p-values."}
+heat_fun(heat_input, "pars")
+```
+
+## Model selection
+
+```{r set-filter-and-order}
+model_filter <- "best.*_1|pars.*_d2|ref_imp_int|ref_simp.*_int|null"
+
+model_order <- c("best model", "parsimonious model", "improved reference model", "simple reference model", "null model")
+```
+
+
+
+```{r tbl-delta-caic}
+#| tbl-cap: cAIC, ΔcAIC, log (𝓛), RMSE (root mean square error), % RMSE (root mean square error relative to the null model) and number of terms (K) of species-specific best, refined and traditional linear mixed-effects models.
+
+delta_caic <- selection_parameters %>%
+  select(model_name, type, family, cAIC, logLik, RMSE, terms_count, SPECIES_SHORT, R2_marginal, R2_conditional) %>%
+  filter(str_detect(model_name, model_filter), # filter all primary models
+         str_detect(family, paste0(final, "|null")) | str_detect(model_name, "ref_simp_e_int|ref_simp_c_int"), # filter for selected model set while keeping the null model and the GDD and CDD reference models
+         !str_detect(model_name, "ref_simp_a_int")) %>% # remove GDD reference model that can't be captured by the pattern, because I wasn't so smart when naming the models
+  group_by(SPECIES_SHORT) %>%
+  mutate(d.cAIC = cAIC - min(cAIC, na.rm = TRUE),
+         RMSE_PERC = round(100 * RMSE / max(RMSE), 0),
+         d.R2_marginal = R2_conditional - R2_marginal) %>%  # recalculate the delta values here to be sure they are correct
+  mutate(type = factor(type, levels = model_order)) %>%
+  select(SPECIES_SHORT, type, family, model_name, cAIC, d.cAIC, logLik, RMSE, RMSE_PERC, R2_marginal, R2_conditional, terms_count, d.R2_marginal) %>% 
+  arrange(SPECIES_SHORT, family, type)
+
+saveRDS(delta_caic %>% ungroup(), paste0(location, "/01_own_data/output_data/delta_caic.rds"))
+
+table <- delta_caic %>%
+  mutate_if(is.numeric, round, 2) %>%
+  datatable(filter = 'top', options = list(scrollX = TRUE, pageLength = 20), rownames=FALSE, colnames = c("Species", "Model type", "Family", "Model name", "cAIC", "ΔcAIC", "log(𝓛)", "RMSE","% RMSE", "R2 marginal", "R2 conditional", "K"))
+table
+```
+
+```{r tbl-calls}
+#| tbl-cap: Model formula of best, most parsimonious, simple and improved reference models per type across species.
+
+best_calls <- selection_parameters %>%
+  filter(str_detect(model_name, paste0(model_filter))) %>% 
+  select(model_name, type, fixed_effects, random_effects, SPECIES_SHORT) %>%
+  pivot_wider(names_from = SPECIES_SHORT, values_from = fixed_effects) %>%
+  mutate(type = factor(type, levels = model_order)) %>% 
+  arrange(type) %>%
+  mutate(across(4:6, ~label_stats_fun(.x, label_table)))
+
+saveRDS(best_calls, paste0(location, "/01_own_data/output_data/calls_selected.rds"))
+
+table <- best_calls %>%
+  select(-random_effects, -type) %>%
+  mutate_if(is.numeric, round, 2) %>%
+  datatable(filter = 'top', options = list(scrollX = TRUE, pageLength = 10, dom = 'Bfrtip'), rownames=FALSE)
+table
+```
+
+## Fitted/Fixed \~ observed day of year
+
+
+```{r fig-predicted-vs-observed-final, fig.cap ="Fixed ~ observed day of year for most parsimonious c models across SPN sites."}
+fun_predicted_observed <- function(filter){
+  ggplot(data_unscaled %>%
+         mutate(SPECIES = recode(SPECIES_SHORT, !!!rename_species_en)) %>%
+         left_join(augment %>%
+                     select(METEO_ID, year, .fixed, model_name, SPECIES_SHORT), by=c("METEO_ID", "year", "SPECIES_SHORT")) %>%
+         filter(str_detect(model_name, paste0(filter))) %>%
+           mutate(model_name = factor(model_name,
+                  levels = c("parsimonious_a_d2a", "ref_imp_int_a", "ref_simp_e_int")))) +
+  geom_point(aes(y=.fixed, x= leaf_colouring, group=model_name, colour=model_name), shape=21, stroke = 1.5, alpha = 0.4)+
+  geom_abline(slope = 1, intercept = 0, color = "#757575", linetype = "dashed", linewidth=1.1) +
+  geom_smooth(aes(y=.fixed, x= leaf_colouring, group=fct_rev(model_name), colour=model_name), method="lm", se=FALSE, linewidth=1.5)+
+  scale_color_manual(values = c("parsimonious_a_d2a" = "#6B8E23", "ref_imp_int_a" = "#FFB90F", "ref_simp_e_int"="#CD5B45"),
+                     labels = c("parsimonious_a_d2a" = "Parsimonious model", "ref_imp_int_a" = "Improved reference model", "ref_simp_e_int" = "CDD reference model")) +
+  # scale_fill_manual(values = c("parsimonious_d_d2a" = "#66BB6A", "ref_imp_int_d" = "#363636"),
+  #                    labels = c("parsimonious_d_d2a" = "Parsimonious Model", "ref_imp_int_d" = "Improved Reference")) +
+  facet_wrap(~ interaction(SPECIES, sep = " "), ncol = 3, scales = "fixed") +
+  lims(y = c(220, 330), x = c(210, 330)) +
+  ylab("Predicted DOY") +
+  xlab("Observed DOY") +
+  theme_report(legend.position="top", angle=90) +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold", size = 10, hjust = 0.5))
+  
+}
+
+fun_predicted_observed("ref_simp_e_int|ref_imp_int_a|parsimonious_a_d2a")
+```
+
+
+
+```{r fit-plot-fun}
+fit_plot_fun <- function(COLOR_STR) {
+  ggplot(data_unscaled %>%
+         left_join(augment %>% select(METEO_ID, year, .fixed, model_name, SPECIES_SHORT), by=c("METEO_ID", "year", "SPECIES_SHORT")) %>%
+         filter(str_detect(model_name, paste0("ref_imp_int_", final, "|parsimonious_", final, "_d2a")))) +
+  geom_point(aes(y=.fixed, x= leaf_colouring, color = {{COLOR_STR}}), shape=21, alpha = 0.5) +
+  geom_abline(slope = 1, intercept = 0, color = "grey", linetype = "dashed") +
+  facet_wrap(~ interaction(SPECIES_SHORT, sep = " "), ncol = 3, scales = "fixed") +
+  ylab("Predicted day of year") +
+  xlab("Observed day of year") +
+  theme_report(legend.position="top", angle=90)+
+  scale_color_viridis_c(option = "viridis")
+}
+```
+
+```{r fig-fit-elevation}
+fit_plot_fun(TREE_ELEVATION)
+```
+
+
+
+
+
+## Effects of parameters
+
+```{r fun-plot-all-effects}
+fun_effects_all <- function(data, order, label) {
+  data <- data %>%
+    filter(!is.na(x)) %>%
+    left_join(label_table %>% select(full, param_order_c2), by = c("Label" = "full")) %>% # partial join with order of parameters
+    mutate(SPECIES = recode(SPECIES_SHORT, !!!rename_species_en),
+           Label = fct_reorder(Label, param_order_c2)) %>%
+    group_by(Label) %>%
+    mutate(Letters = paste0(letters[cur_group_id()], ")")) %>%
+    ungroup()
+
+  ggplot(data, aes(x = x, y = predicted, ymin = conf.low, ymax = conf.high,
+                   color = SPECIES_SHORT, fill = SPECIES_SHORT)) + 
+  geom_line(size = 1, aes(group = interaction(SPECIES_SHORT, model_name))) +
+  geom_ribbon(aes(ymin = conf.low, ymax = conf.high, group = interaction(SPECIES_SHORT, model_name)),
+              alpha = 0.3, color = NA, fill = "grey") +
+  geom_text(data = data %>% group_by(Label) %>% slice(1), aes(label = Letters), x = -Inf, y = Inf, hjust = -1.1, vjust = 1.7, inherit.aes = FALSE, fontface = "bold") +
+  facet_wrap(~ Label, scales = "free_x", strip.position="bottom") +
+  labs(x = "", y = "DOY") +
+  coord_cartesian(ylim = c(250, 325)) +
+  species_color_scale(label) +
+  theme_report(legend.position = "top", hjust = 0.5) +
+  theme(
+    strip.background = element_rect(fill = NA, colour = NA, size = 1),
+    strip.placement = "outside",
+    strip.text = element_markdown(hjust = 0.5),
+    panel.spacing = unit(1, "lines"),
+    axis.title.x = element_blank(),
+    axis.text.x = element_text(margin = ggplot2::margin(t = 3)),
+    axis.ticks.length.x = unit(0.2, "cm"),
+    panel.border = element_rect(color = "#E8E8E8", fill = NA, linewidth=1.5))
+  }
+```
+
+```{r load-all-models}
+all_models <- list.files(path = paste0(location, "/01_own_data/output_data"),
+                     pattern = "^models.*\\.rds$",
+                     full.names = TRUE) %>%
+  lapply(readRDS) %>% 
+  bind_rows()
+
+result_models <- all_models %>% 
+  filter(str_detect(model_name, "best_.*1|parsimonious_.*d2a"),
+         str_detect(family, "a|d|e"))
+```
+
+
+```{r process-and-predict-fun}
+process_and_predict_df <- function(model_df, model_name_str) {
+  predictions_df <- NULL
+  filtered_model_df <- model_df %>% filter(str_detect(model_name, model_name_str))
+    
+  random_simple <- readRDS(paste0(location, "/01_own_data/random_simple.rds"))
+  assign("random_simple", random_simple, envir = .GlobalEnv)
+
+  autoregression_simple <- readRDS(paste0(location, "/01_own_data/autoregression_simple.rds"))
+  assign("autoregression_simple", autoregression_simple, envir = .GlobalEnv)
+  
+  for (i in seq_len(nrow(filtered_model_df))) {
+    model <- filtered_model_df$model[[i]] # filter model
+    fixed_effects <- formula(model) # get fixed effects
+    model[["call"]][["fixed"]] <- as.formula(fixed_effects) # paste fixed effect back into the model to replace "fixed effects"
+    terms <- filtered_model_df[["terms"]][[i]] # get terms
+
+    for (term in terms) {
+      # make prediction
+      prediction <- tryCatch({
+        predict_response(model, terms = paste(term, "[all]", sep = " "))
+      }, error = function(e) {
+        NULL  # Return NULL on error
+      }) %>%
+        as.data.frame() %>% # transform prediction output to data frame
+        mutate(model_name = paste0(filtered_model_df$model_name[[i]]), # add model name
+               SPECIES_SHORT = paste0(filtered_model_df$SPECIES_SHORT[[i]])) # add species
+      
+      if (!is.null(prediction)) {
+        prediction$x <- as.numeric(as.character(prediction$x))
+        #prediction$Model <- species
+        prediction$Term <- term
+        
+        if (is.null(predictions_df)) {
+          predictions_df <- prediction
+        } else {
+          predictions_df <- bind_rows(predictions_df, prediction) %>% as.data.frame() %>% mutate(Label = label_fun_sim(Term))
+        }
+      }
+    }
+  }
+  
+  predictions_df
+}
+```
+
+### Best models
+
+```{r process-best}
+effects_best <- process_and_predict_df(result_models, "best_.*_1")
+```
+
+```{r fig-effects-best-final, fig.height=7, fig.width=7, fig.cap="Mean effects of parameters on day of year for each best model and species. Different curves of the same colour show effects of different model families for the same species and parameter."}
+fun_effects_all(effects_best %>% filter(model_name %like% paste0("best_", final, "_1")), order, "english")
+```
+
+
+
+```{r fun-mixed-effects, eval=FALSE}
+effects_fun_new_num <- function(data, order, label, type = "line"){
+  data <- data %>%
+    mutate(SPECIES = recode(SPECIES_SHORT, !!!rename_species_en),
+           Label = factor(Label, levels = c(order, setdiff(unique(Label), order)))) %>%
+      filter(!is.na(x))
+  
+  terms <- unique(data$Term)
+  
+  plots <- list()
+  
+  data <- data %>%
+    mutate(SPECIES = recode(SPECIES_SHORT, !!!rename_species_en),
+           Label = factor(Label, levels = c(order, setdiff(unique(Label), order)))) %>%
+      filter(!is.na(x))
+  
+  for (i in terms) {
+    plot_data <- data %>%
+      filter(Term == i)
+
+    p <- ggplot(plot_data, aes(x = x, y = predicted, ymin = conf.low, ymax = conf.high)) +
+      geom_line(size = 1, aes(group = interaction(SPECIES, model_name), colour = SPECIES)) +
+      geom_ribbon(aes(ymin = conf.low, ymax = conf.high, fill = SPECIES_SHORT, group = interaction(SPECIES, model_name)), 
+                  fill = "grey", alpha = 0.3, color = NA) +
+      labs(x = paste0(" ", unique(plot_data$Label)), y = "") +
+      ylim(250, 325)+
+      #ggtitle(paste0(" ", unique(plot_data$Letters), unique(plot_data$Label))) +
+      ggtitle(paste0(" ")) +
+      species_color_scale("english") +
+      theme_report(legend.position = "none", hjust = 0.5) +
+      theme(strip.background = element_rect(fill = NA, colour = NA, size = 1),
+            panel.spacing = unit(1, "lines"),
+            strip.text = element_markdown(hjust=0),
+            plot.title = element_text(size=10),
+            axis.title.x = element_text(size = 10.5),
+            plot.margin = margin(t = 10, b = 10))
+    
+     plots[[i]] <- p
+  }
+  
+    return(plots)
+
+}
+
+effects_fun_new_cat <- function(data, order, label, type = "line"){
+  terms <- unique(data$Term)
+  c
+  plots <- list()
+  
+  data <- data %>%
+    mutate(SPECIES = recode(SPECIES_SHORT, !!!rename_species_en),
+           Label = factor(Label, levels = c(order, setdiff(unique(Label), order))))
+  
+  for (i in terms) {
+    order <- c("flat", "base", "mid", "upper", "free", "group", "forest")
+    
+    plot_data <- data %>%
+      filter(Term == i) %>%
+      mutate(x = case_when(x %like% "crest" ~ "upper",
+                           x %like% "base" ~ "base",
+                           x %like% "mid" ~ "mid",
+                           x %like% "stand" ~ "free",
+                           TRUE ~ x), 
+             x = factor(x, levels = c(order, setdiff(unique(x), order))))
+
+
+    p <- ggplot(plot_data, aes(x = x, y = predicted, ymin = conf.low, ymax = conf.high)) +
+      geom_errorbar(aes(ymin = conf.low, ymax = conf.high), width = 0.2, colour= "grey") +
+      geom_point(aes(colour = SPECIES), size = 2.5) +
+      labs(x = paste0(" ", unique(plot_data$PARAMETER)), y = "") +
+      ylim(250, 325)+
+      #ggtitle(paste0(" ", unique(plot_data$PARAMETER))) +
+      ggtitle(paste0(" ")) +
+      species_color_scale("english") +
+      theme_report(legend.position = "none", hjust = 0.5) +
+      theme(strip.background = element_rect(fill = NA, colour = NA, size = 1),
+            panel.spacing = unit(1, "lines"),
+            strip.text = element_markdown(hjust=0),
+            plot.title = element_text(size=10),
+            axis.title.x = element_text(size = 10.5),
+            plot.margin = margin(t = 10, b = 10))
+    
+     plots[[i]] <- p
+  }
+  
+    return(plots)
+
+}
+```
+
+```{r fig-effects-best-a, fig.width=8, fig.height=8, eval=FALSE}
+# Generate numeric and categorical plots
+plots_num <- effects_fun_new_num(effects_best_a_numeric, order, "english")
+#plots_cat <- effects_fun_new_cat(effects_best_a_categoric, order, "english")
+plot_legend <- ggdraw() + draw_grob(as_grob(legend))
+
+plots_list <- c(plots_num, # plots_cat,
+                list(Legend = plot_legend))  # Ensure named list
+
+desired_order <- c("T.E", "T.A", "AWC", "DROUGHT", "leaf_unfolding", "Legend")  
+
+# Ensure only available plots are selected from `plots_list`
+ordered_plots <- plots_list[desired_order]  # Apply order of plots
+
+# Generate letter labels dynamically (e.g., "a", "b", "c", ...)
+letters_list <- paste0(letters[1:length(ordered_plots)], "")  # Append empty string if needed
+
+facet_reference <- tibble(
+  desired_order = desired_order,
+  letters_list = letters_list)
+
+letters_list[length(letters_list)] <- ""  # Remove letter from legend
+
+# Create the main plot grid
+base_plot <- plot_grid(
+  plotlist = ordered_plots,
+  ncol = 2, nrow = 2
+)
+
+p <- ggdraw() +
+  draw_plot(base_plot) +
+  draw_plot_label(
+    label = letters_list,
+    x = rep(seq(0.05, 0.72, length.out = 2), 2),
+    y = rep(seq(1.000, 0.255, length.out = 3), each = 3),
+    size = 14,
+    hjust = 0.5,
+    fontface = "bold"
+  ) +
+  draw_label("DOY", x = 0.012, y = 0.5, angle = 90, size = 16)
+
+# Add right margin
+final_plot <- plot_grid(
+  p + theme(plot.margin = margin(r = 30)), # Increase right margin
+  ncol = 1
+)
+
+final_plot
+```
+
+### Parsimonious models
+
+```{r process-pars}
+effects_pars2d <- process_and_predict_df(result_models, "parsimonious_.*_d2a")
+```
+
+```{r effect-size-final}
+effect_size_final <- effects_pars2d %>%
+  filter(model_name %like% paste0("parsimonious_", final)) %>%
+  group_by(SPECIES_SHORT, Label, Term) %>%
+  summarise(MIN = round(min(predicted), 2),
+            MEDIAN = round(median(predicted), 2),
+            MAX = round(max(predicted), 2),
+            SIZE = round(max(predicted) - min(predicted), 2),
+            SIZE_MEDIAN_MAX = round(max(predicted) - MEDIAN, 2),
+            SIZE_MEDIAN_MIN = round(MEDIAN - min(predicted), 2),
+            MIN_TERM = x[which.min(predicted)],
+            MAX_TERM = x[which.max(predicted)],
+            CARBON_PREDICTION = SIZE * 4) %>% 
+  arrange(desc(CARBON_PREDICTION)) %>%
+  mutate(SPECIES = recode(SPECIES_SHORT, !!!rename_species_en)) %>%
+  ungroup() %>%
+  select(Label, SPECIES, everything())
+```
+
+```{r fig-effect-size-final, fig.height=3, fig.width=5}
+facet_stats <- effect_size_final %>%
+  group_by(SPECIES) %>%
+  summarise(min_val = min(SIZE, na.rm = TRUE),
+            max_val = max(SIZE, na.rm = TRUE),
+            mid_val = mean(SIZE, na.rm = TRUE),
+            .groups = "drop")
+
+effect_scaled <- effect_size_final %>%
+  left_join(facet_stats, by = "SPECIES") %>%
+  mutate(
+    scaled_effect = (SIZE - min_val) / (max_val - min_val)) %>%
+  inner_join(label_table %>% select(term, param_order_c2, category_c2), by = c("Term" = "term")) %>% # partial join with order of parameters
+  mutate(PARAM_ORDER = case_when(is.na(param_order_c2) ~ 11,
+                                 TRUE ~ as.numeric(param_order_c2)),
+         PARAMETER = fct_reorder(Label, -PARAM_ORDER))
+
+ggplot(effect_scaled, aes(x = SPECIES, y = PARAMETER, fill = scaled_effect)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "#FFA54F", mid = "#FF7F24", high = "#CD661D", midpoint = 0.5, limits = c(0, 1)) +
+  geom_text(aes(label = round(SIZE, 2)), size = 3, vjust = 0, colour = "#4F4F4F") +
+  xlab("") +
+  ylab("") +
+  scale_x_discrete(position = "top") +
+ # facet_nested(rows = vars(category), scales = "free_y", space = "free_y", switch = "y") +
+  theme_report(legend.position = "none") +
+  theme(
+    axis.text.x = element_text(hjust = 0.5, face = "bold"),
+    strip.background = element_blank(),
+    panel.grid = element_blank())
+```
+
+
+```{r fig-effects-pars-final, fig.width=7, fig.height=7, fig.cap="Mean effects of parameters on day of year for the most parsimonious model per species."}
+fun_effects_all(effects_pars2d %>% filter(model_name %like% paste0("parsimonious_", final, "_d2a")), order, "english")
+```
+
+### Effects of interactions
+
+```{r fun-interaction-effect}
+fun_interaction_effect <- function(model_string, species_string, term_string, lab_string, legend_string = c("low", "medium", "high"), color_string = c("#FF7F00", "#698B22", "#1874CD")){
+
+filtered_models <- result_models %>% filter(str_detect(model_name, model_string), str_detect(SPECIES_SHORT, species_string))
+prediction <- predict_response(filtered_models$model[[1]], term = term_string)
+  
+ggplot(prediction, aes(x = x, y = predicted)) +
+  geom_ribbon(aes(ymin = conf.low, ymax = conf.high, group = group), 
+                fill = "grey", alpha = 0.3, color = NA)+
+  geom_line(size = 1, aes(group = factor(group), colour = factor(group))) +
+  labs(x = lab_string, y = "DOY", colour = "Group") +
+  scale_color_manual(values = color_string, labels = legend_string) +
+  guides(colour = guide_legend(reverse = TRUE)) + # Reverse the legend order
+  theme_report(legend.position = "top", hjust = 0.5)
+}
+```
+
+```{r fig-interaction-final, fig.width = 4, fig.height = 3, fig.cap="Effects of the interaction between drought and available water capacity at sites with low, medium and high water capacity (set to standard deviation) for larch."}
+fun_interaction_effect(paste0("parsimonious_", final, "_d2a"), "LD", c("DROUGHT [all]", "AWC"), "CWB (mm)", c("low AWC", "medium AWC", "high AWC"))
+```
+
+```{r save-output}
+saveRDS(model_filter, paste0(location, "/01_own_data/model_filter.rds"))
+saveRDS(effect_size_final %>% ungroup(), paste0(location, "/01_own_data/output_data/effect_size_final.rds"))
+```
+
+### Additional plots
+
+```{r fig-site-stats-colouring, fig.height=8, fig.width=8}
+summary_stats <- data_unscaled %>%
+  mutate(SPECIES = recode(SPECIES_SHORT, !!!rename_species_en)) %>% 
+  group_by(SPECIES) %>% 
+  summarise(
+    min_leaf = min(leaf_colouring, na.rm = TRUE),
+    max_leaf = max(leaf_colouring, na.rm = TRUE),
+    med_leaf = median(leaf_colouring, na.rm = TRUE))
+
+count_labels <- data_unscaled %>%
+  mutate(SPECIES = recode(SPECIES_SHORT, !!!rename_species_en)) %>% 
+  count(METEO_ID, SPECIES)
+
+ggplot(data_unscaled %>% mutate(SPECIES = recode(SPECIES_SHORT, !!!rename_species_en))) +
+  geom_violin(aes(x = METEO_ID, y = leaf_colouring)) +
+  geom_hline(data = summary_stats, aes(yintercept = min_leaf, group = SPECIES), color = "blue", linetype = "solid") +
+  geom_hline(data = summary_stats, aes(yintercept = max_leaf, group = SPECIES), color = "red", linetype = "solid") +
+  geom_hline(data = summary_stats, aes(yintercept = med_leaf, group = SPECIES), color = "black", linetype = "solid") +
+  geom_text(
+    data = count_labels,
+    aes(x = METEO_ID, y = 335, label = n),
+    vjust = -0.5,
+    size = 2) +
+  lims(y=c(215,350))+
+  labs(x = "Site", y = "DOY") +
+  facet_wrap(~SPECIES, ncol = 1) +
+  theme_report(angle = 90) +
+  theme(strip.background = element_rect(fill = NA, colour = NA, size = 1),
+            panel.spacing = unit(1, "lines"),
+            strip.text = element_markdown(hjust=0),
+            plot.title = element_text(size=10),
+            axis.title.x = element_text(size = 10.5),
+            plot.margin = margin(t = 10, b = 10, l = 10))
+```
+
+```{r fig-site-stats-unfolding, fig.height=8, fig.width=8}
+summary_stats <- data_unscaled %>%
+  mutate(SPECIES = recode(SPECIES_SHORT, !!!rename_species_en)) %>% 
+  group_by(SPECIES) %>% 
+  summarise(
+    min_leaf = min(leaf_unfolding, na.rm = TRUE),
+    max_leaf = max(leaf_unfolding, na.rm = TRUE),
+    med_leaf = median(leaf_unfolding, na.rm = TRUE))
+
+ggplot(data_unscaled %>% mutate(SPECIES = recode(SPECIES_SHORT, !!!rename_species_en))) +
+  geom_violin(aes(x = METEO_ID, y = leaf_unfolding)) +
+  geom_hline(data = summary_stats, aes(yintercept = min_leaf, group = SPECIES), color = "blue", linetype = "solid") +
+  geom_hline(data = summary_stats, aes(yintercept = max_leaf, group = SPECIES), color = "red", linetype = "solid") +
+  geom_hline(data = summary_stats, aes(yintercept = med_leaf, group = SPECIES), color = "black", linetype = "solid") +
+  geom_text(
+    data = count_labels,
+    aes(x = METEO_ID, y = 165, label = n),
+    vjust = -0.5,
+    size = 2) +
+  lims(y=c(70,180))+
+  labs(x = "Site", y = "DOY") +
+  facet_wrap(~SPECIES, ncol = 1) +
+  theme_report(angle = 90) +
+  theme(strip.background = element_rect(fill = NA, colour = NA, size = 1),
+            panel.spacing = unit(1, "lines"),
+            strip.text = element_markdown(hjust=0),
+            plot.title = element_text(size=10),
+            axis.title.x = element_text(size = 10.5),
+            plot.margin = margin(t = 10, b = 10, l = 10))
+```

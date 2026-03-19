@@ -1,0 +1,334 @@
+---
+editor: 
+  markdown: 
+    wrap: 72
+editor_options: 
+  chunk_output_type: inline
+execute:
+    freeze: false
+    cache: false
+---
+
+# Temperature
+
+```{r load-libraries}
+location <- paste0(getwd())
+source(paste0(location, "/00_helpers/setup.R")) #common libraries and custom functions
+source(paste0(location, "/00_helpers/species_and_phases.R"))
+
+library("rlang") # handle expressions
+
+lib_temperature <- c(
+  "rlang" # handle expressions
+  )
+package_fun(lib_temperature, "temperature")
+
+DAILY_TEMP <- readRDS(paste0(location, "/01_own_data/raw_gdd_input.rds")) %>%
+  filter(SPECIES_SHORT %in% species_list) %>%
+  select(-date, -day)
+
+sample_data <- readRDS(paste0(location, "/01_own_data/sample_data.rds"))
+phenology_cut <- readRDS(paste0(location, "/01_own_data/input_phenology_cut.rds")) %>%
+  filter(!is.na(leaf_colouring)) %>%
+  group_by(SAMPLE_CODE) %>%
+  filter(n() >= 4)
+```
+
+## Data collection
+
+Weather data was extracted with Tom Hands python Script from the
+unpublished DAYMET files provided by Dirk Schmatz from WSL. The
+coordinates used for extraction were the individual tree coordinates.
+
+```{r raw-climate-daymet-prcp, fig.cap="Mean modelled monthly precipitation sum per SPN site."}
+ggplot(DAILY_TEMP %>%
+         group_by(SAMPLE_CODE, month) %>%
+         summarize(prcp = mean(prcp)))+
+  geom_line(aes(x=month, y=prcp, group=SAMPLE_CODE), color="blue")+
+  labs(x = "Year",
+       y = "Precipitation (mm)")+
+  theme_report(angle = 90)
+```
+
+```{r fig-monthly-mean-tave, fig.cap="Modelled monthly average mean temperature per SPN site."}
+ggplot() +
+  geom_line(data = DAILY_TEMP %>%
+              group_by(SET_CODE = SAMPLE_CODE, month) %>%
+              summarize(tave = mean(tave),
+                        tmin = mean(tmin)),
+            aes(x = month, y = tave, group = SET_CODE), color = "red") +
+  labs(x = "Month", y = "Monthly average temperature (°C)") +
+  theme_report(angle = 90, hjust=0.5)
+```
+
+```{r fig-monthly-mean-tmin, fig.width = 8, fig.height = 5, fig.cap="Modelled monthly average minimum temperature per SPN site."}
+ggplot() +
+  geom_line(data = DAILY_TEMP %>%
+              group_by(SET_CODE = SAMPLE_CODE, month) %>%
+              summarize(tave = mean(tave),
+                        tmin = mean(tmin)),
+            aes(x = month, y = tmin, group = SET_CODE), color = "blue") +
+  labs(x = "Month", y = "Average monthly minimum temperature (°C)") +
+  theme_report(angle = 90, hjust=0.5)
+```
+
+```{r calculate-end, include=TRUE, echo=TRUE, filename="Calculation of the end of accumulation with mean and quantile DOY per SPN site and the start of the integration period 30 and 60 days before the event."}
+END <- phenology_cut %>% 
+  group_by(SAMPLE_CODE) %>%
+  nest() %>%
+  # determine quantile and mean site DOY
+  mutate(QUANT = map(data, ~ summarize(.x,
+                                       QUANT = quantile(leaf_colouring, 0.05),
+                                       MEAN = mean(leaf_colouring)))) %>%
+  unnest(QUANT) %>% 
+  mutate(D30 = QUANT - 30,
+         D45 = QUANT - 45) %>%
+  select(-data) %>%
+  ungroup()
+```
+
+## Calculate integrated values
+
+A considerable number of sites does not reach a average monthly mean
+temperature over 15 °C in August, and average monthly mean temperatures
+in September are even lower (@fig-monthly-mean-tave). The average
+monthly minimum temperature for most sites is well below 15 °C
+(@fig-monthly-mean-tave). Therefore, temperatures above 15 °C are
+unlikely to trigger leaf colouring at such sites and a base temperature
+for CDD above 15 °C is not justified. I calculated all CDD with a base
+temperature from 0 - 20 °C, and all GDD with a base temperature from 0 -
+10 °C in steps of 2-3 °C starting from summer solstice, one month after
+summer solstice, six weeks after summer solstice or two months after
+summer solstice until the site $Q_{DOY_{0.05}}$ or site mean DOY.
+
+```{r define-fixed-dates, include=TRUE, echo=TRUE, filename="Settings for calculation of climate variables."}
+# base temperatures
+AVE00 <- 0
+AVE03 <- 3
+AVE05 <- 5
+AVE08 <- 8
+AVE10 <- 10
+AVE12 <- 12
+AVE15 <- 15
+
+# start DOY
+SOL0 <- 173 # 21.06.
+SOL4 <- 203 # 21.07.
+SOL6 <- 218 # 05.08.
+SOL8 <- 233 # 20.08.
+```
+
+```{r create-daily-expressions, include=TRUE, echo=TRUE, filename="Create expressions for daily degree days."}
+expressions_temp <- expand.grid(
+  TEMP = c("CDD", "GDD"),
+  BASES = c("AVE00", "AVE03", "AVE05", "AVE08", "AVE10", "AVE12", "AVE15")) %>%
+  mutate(
+    VARIABLE_NAME = glue::glue("{TEMP}_{BASES}") |> as.character(),
+    EXPRESSION    = case_when(TEMP == "GDD" ~ glue::glue("{VARIABLE_NAME} = tave - {BASES}"),
+                              TEMP == "CDD" ~ glue::glue("{VARIABLE_NAME} = ifelse(({BASES} - tave) < 0, 0, ({BASES}-tave))"))) %>%
+  filter(!str_detect(VARIABLE_NAME, "GDD_AVE12|GDD_AVE15|CDD_AVE0|CDD_AVE3|CDD_AVE5")) # remove unnecessary variables
+  
+
+expressions_temp <- expressions_temp$EXPRESSION %>%
+  map(parse_expr) %>%
+  set_names(expressions_temp$VARIABLE_NAME)
+```
+
+```{r create-variable-combinations-temperature, include=TRUE, echo=TRUE, filename="Create expressions for GDD and CDD sums."}
+#| tbl-cap: GDD and CDD integration methods.
+
+# build build named expressions
+expressions <- expand.grid(
+  TEMP = c("CDD", "GDD"),
+  TYPE= c("sum"),
+  STARTS = c("SOL0", "SOL4", "SOL6", "SOL8", "D30", "D45"),
+  ENDS = c("QUANT"),
+  BASES = c("AVE00", "AVE03", "AVE05", "AVE08", "AVE10", "AVE12", "AVE15")) %>%
+  mutate(
+    VARIABLE_NAME = glue::glue("{TEMP}_{TYPE}_{STARTS}_{ENDS}_{BASES}") |> as.character(),
+    T_COL       = glue::glue("{TEMP}_{BASES}") |> as.character(),
+    EXPRESSION    = case_when(TEMP == "GDD" ~ glue::glue("{TYPE}(if_else(DATE_NUMBER <= {ENDS} & DATE_NUMBER >= {STARTS} & tave > {BASES}, {T_COL}, NA_real_, missing = NA_real_), na.rm=TRUE)"),
+                              TEMP == "CDD" ~ glue::glue("{TYPE}(if_else(DATE_NUMBER <= {ENDS} & DATE_NUMBER >= {STARTS} & tave < {BASES}, {T_COL}, NA_real_, missing = NA_real_), na.rm=TRUE)"))) %>%
+  filter(!str_detect(T_COL, "GDD_AVE10|GDD_AVE12|GDD_AVE15|CDD_AVE3|CDD_AVE0|CDD_AVE3|CDD_AVE5")) %>% # remove implausible base temperatures
+  filter(!str_detect(VARIABLE_NAME, "CDD_sum_SOL0|CDD_sum_SOL8|GDD_sum_D30"))
+
+tbl <- expressions %>% 
+  select(#-EXPRESSION,
+         VARIABLE_NAME, EXPRESSION) %>%
+  datatable(rownames = FALSE)
+tbl
+
+# turn expressions into named list
+expressions <- expressions$EXPRESSION %>%
+  map(parse_expr) %>%
+  set_names(expressions$VARIABLE_NAME)
+```
+
+```{r calculate-daily-gdd, include=TRUE, echo=TRUE, filename="Execute calculation of degree days."}
+TEMP_INPUT <- DAILY_TEMP %>% # replace with daily temperatures
+  #dplyr::filter(SAMPLE_CODE %like% "SLN_FS") %>% # use SLN_FS for debugging
+  group_by(year, METEO_ID, SPECIES_SHORT, SAMPLE_CODE) %>% 
+  nest() %>%
+  mutate(GDD = map(data, ~ summarise(.x, !!!expressions_temp,
+                                     tave = tave,
+                                     DATE_NUMBER = DATE_NUMBER)))
+```
+
+```{r calculate-sums-temperature, include=TRUE, echo=TRUE, filename="Execute calculation of GDD and CDD sums."}
+TEMPERATURE <- TEMP_INPUT %>%
+  right_join(END, by="SAMPLE_CODE") %>% 
+  #dplyr::filter(SAMPLE_CODE %like% "SLN_FS") %>% # use SLN_FS for debugging
+  dplyr::mutate(TEMP_OUTPUT = map(GDD, ~ summarise(.x, !!!expressions))) %>%
+  mutate(leaf_colouring = map(data, ~select(.x, leaf_colouring) %>% unique())) %>% 
+  select(-data, -GDD) %>%
+  unnest(cols = c(TEMP_OUTPUT, leaf_colouring)) %>%
+  mutate(across(where(is.numeric) & !all_of("leaf_colouring"), ~ replace_na(.x, 0))) %>%
+  ungroup()
+```
+
+```{r fig-distribution, fig.width=15, fig.height=15}
+ggplot(data = TEMPERATURE %>%
+         select(SPECIES_SHORT, is.numeric) %>%
+         pivot_longer(cols=-c(leaf_colouring, SPECIES_SHORT, -D30, -D45, -MEAN, -QUANT, -year), names_to = "PARAMETER", values_to="VALUE"),
+       aes(x = VALUE, y = leaf_colouring, group=SPECIES_SHORT, colour=SPECIES_SHORT)) +
+  geom_point(shape=21, alpha=0.2) +
+  geom_smooth(method = "loess", se = FALSE, linewidth=1) +
+  facet_wrap(~PARAMETER, scales = "free", ncol = 5) +
+  xlab("Explanatory variable") +
+  ylab("Day of year") +
+  species_color_scale("short") +
+  theme_report(angle = 90, legend.position = "top")
+```
+
+## Correlation analysis
+
+The relationship between the temperature variables and the DOY of leaf
+colouring was assessed with a Spearman correlation.
+
+```{r calculate-correlation-doy, include=TRUE, echo=TRUE, filename="Calculation of Spearman correlation."}
+CORRELATION <- TEMPERATURE %>%
+  select(SPECIES_SHORT, leaf_colouring, contains("GDD"), contains("CDD")) %>%
+  pivot_longer(cols=-c(leaf_colouring, SPECIES_SHORT), names_to = "PARAMETER", values_to="VALUE") %>%
+  group_by(PARAMETER, SPECIES_SHORT) %>%
+  filter(!is.na(VALUE),
+         !is.nan(VALUE)) %>% 
+  summarize(correlation = cor(leaf_colouring, VALUE, use = "complete.obs", method = "spearman"),
+            p_value = cor.test(leaf_colouring, VALUE)$p.value,
+            .groups = "drop") %>%
+  rename(DOY_CORRELATION = correlation) %>%
+  mutate(SPECIES = recode(SPECIES_SHORT, !!!rename_species_en),
+         significance = case_when(p_value <= 0.001 ~ "***",
+                                  p_value > 0.001 & p_value <= 0.01 ~ "**",
+                                  p_value > 0.01 & p_value <= 0.05 ~ "*",
+                                  p_value > 0.05 & p_value <= 0.1 ~ "•",
+                                  TRUE ~ NA_character_))
+
+correlation_fun <- function(SPECIES){
+  table <- CORRELATION %>%
+    filter(SPECIES_SHORT == SPECIES) %>%
+    arrange(desc(DOY_CORRELATION), p_value) %>%
+    select(-SPECIES_SHORT, -SPECIES, -significance) %>% 
+    mutate_if(is.numeric, round, 3) %>%
+    datatable(rownames = FALSE, filter = 'top', options = list(scrollX = TRUE, pageLength = 5),
+              colnames = c("Parameter", "Correlation", "p-value"))
+  table
+}
+```
+
+## Distributions and correlations
+
+```{r fig-corr-gdd, fig.width=6, fig.height=9, fig.cap="Spearman correlation at the 95% confidence level between GDD variables (starting at: SOL0 = 21.06.; SOL4 = 21.07.; SOL6 = 05.08.; SOL8 = 20.08.) and the DOY of leaf colouring of Fagus sylvatica, Larix decidua and Tilia cordata."}
+ggplot(data = CORRELATION %>% filter(PARAMETER %like% "GDD") %>%
+         mutate(PARAMETER = PARAMETER  %>%
+                  str_replace("GDD_", "") %>%
+                  str_replace_all("_", " ") %>%
+                  str_replace_all("QUANT", "Q0.05") %>%
+                  str_replace_all("AVE", "Base ") %>%
+                  str_replace_all("Base 0" , "Base ") %>% 
+                  str_c(" °C")),
+       aes(x=PARAMETER, y=DOY_CORRELATION))+
+  annotate(geom = "rect", xmin = -Inf, xmax = Inf, ymin = -0.5, ymax = 0.5, fill = "grey", alpha = 0.2) +
+  geom_text(aes(label = significance), y = -0.3, nudge_x = 0.055, na.rm = TRUE, angle = 90) +
+  geom_point() +
+  geom_hline(yintercept = 0) +
+  facet_wrap(~SPECIES, ncol=1)+
+  labs(y="Correlation", x="GDD variable")+
+  ylim(-0.6,0.6)+
+  theme_report(angle=90)
+```
+
+```{r fig-corr-cdd, fig.width=6, fig.height=9, fig.cap="Spearman correlation at the 95% confidence level between CDD variables (starting at: SOL0 = 21.06.; SOL4 = 21.07.; SOL6 = 05.08.; SOL8 = 20.08.) and the DOY of leaf colouring of Fagus sylvatica, Larix decidua and Tilia cordata."}
+ggplot(data = CORRELATION %>% filter(PARAMETER %like% "CDD") %>% 
+       mutate(PARAMETER = PARAMETER  %>%
+                  str_replace("CDD_", "") %>%
+                  str_replace_all("_", " ") %>%
+                  str_replace_all("QUANT", "Q0.05") %>%
+                  str_replace_all("AVE", "Base ") %>%
+                  str_replace_all("Base 0" , "Base ") %>% 
+                  str_c(" °C")),
+       aes(x=PARAMETER, y=DOY_CORRELATION))+
+  annotate(geom = "rect", xmin = -Inf, xmax = Inf, ymin = -0.5, ymax = 0.5, fill = "grey", alpha = 0.2) +
+  geom_point() +
+  geom_text(aes(label = significance), y = -0.3, nudge_x = 0.055, na.rm = TRUE, angle = 90) +
+  geom_hline(yintercept = 0) +
+  facet_wrap(~SPECIES, ncol=1)+
+  labs(y="Correlation", x="CDD variable")+
+  ylim(-0.6,0.6)+
+  theme_report(angle=90)
+```
+
+```{r tbl-correlation-fs}
+#| tbl-cap: Pearson correlation at the 95% confidence level between high or low temperature parameter and DOY of leaf colouring of Fagus sylvatica.
+correlation_fun("FS")
+```
+
+```{r tbl-correlation-ld}
+#| tbl-cap: Pearson correlation at the 95% confidence level between high or low temperature parameter and DOY of leaf colouring of Larix decidua.
+correlation_fun("LD")
+```
+
+```{r tbl-correlation-tc}
+#| tbl-cap: Pearson correlation at the 95% confidence level between high or low temperature parameter and DOY of leaf colouring of Tilia cordata.
+correlation_fun("TC")
+```
+
+```{r pairs, warning=FALSE, fig.height=15, fig.retina=2, fig.cap = "Pairs plot of temperature and degree day sums for leaf colouring at all sampled SPN sites. Degree day variables represent a single value of accumulated temperature from the respective starting day until the respective day of year.", eval=FALSE}
+pairs_gdd <- TEMPERATURE %>% ungroup() %>% select(is.numeric, -contains("END"), -contains("START")) %>% filter(year >= 2018)
+  
+ggpairs(pairs_gdd, showStrips=TRUE, progress=FALSE)+
+  theme_report(angle=90)
+```
+
+```{r tbl-cdd-selection}
+#| tbl-cap: Variable selection for CDD according to the correlation between the site Q0.05 of leaf colouring and plausible integration periods of temperature.
+VARIABLE_SELECTION_CDD <- CORRELATION %>%
+  filter(str_detect(PARAMETER, "CDD"),
+         #p_value <= 0.1,
+         !PARAMETER %like% "SOL8|SOL0", 
+         abs(DOY_CORRELATION) >= 0.05
+         ) %>%
+  group_by(PARAMETER) %>%
+  filter(n() == 3)
+
+tbl <- VARIABLE_SELECTION_CDD %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2))) %>%
+  select(-SPECIES, -significance) %>% 
+  arrange(PARAMETER, DOY_CORRELATION) %>% 
+  datatable(rownames = FALSE, filter = 'top', options = list(scrollX = TRUE, pageLength = 10),
+              colnames = c("Parameter", "Species", "Correlation", "p-value"))
+tbl
+```
+
+To select of the most plausible CDD variable I excluded integration
+periods that likely start too early or too late, namely at summer
+solstice or 8 weeks after summer solstice, when leaf colouring may
+already be in progress and high elevation sites.
+
+```{r save-output}
+saveRDS(TEMPERATURE %>%
+          select(year, SAMPLE_CODE, leaf_colouring,
+                 CDD_sum_D30_QUANT_AVE15, CDD_sum_D45_QUANT_AVE15, CDD_sum_SOL4_QUANT_AVE15,
+                 GDD_sum_SOL0_QUANT_AVE00, GDD_sum_SOL4_QUANT_AVE00, GDD_sum_SOL0_QUANT_AVE05) %>%
+          ungroup(),
+        paste0(location, "/01_own_data/input_temperature_colouring.rds"))
+```

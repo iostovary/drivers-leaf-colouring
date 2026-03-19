@@ -1,0 +1,663 @@
+---
+output: html_document
+editor_options: 
+  chunk_output_type: inline
+execute:
+    freeze: false
+    eval: true
+---
+
+```{r parameters, include=FALSE, eval=TRUE}
+phase <- phase_ID #<-"leaf_colouring"
+species <- species_ID #<-"FS"
+```
+
+# Species name
+
+```{r setup, include=FALSE, eval=TRUE}
+location <- paste0(getwd())
+source(paste0("00_helpers/setup.R")) #common libraries and custom functions
+source(paste0("00_helpers/species_and_phases.R"))
+
+lib_results <- c(
+  "MuMIn",
+  "lattice",
+  "nlme",
+  "cAIC4",
+  "performance",
+  "broom.mixed"
+  )
+package_fun(lib_results, "results1")
+
+fun_get_caic <- function(x) {
+  tryCatch({
+    cAIC(x)$caic#$caic # Accessing the specific value from the cAIC function
+  }, error = function(e) {
+    NA # Return NA or some indication of failure for models that cause an error
+  })
+}
+
+fun_get_log <- function(x) {
+  tryCatch({
+    cAIC(x)$loglikelihood
+  }, error = function(e) {
+    NA # Return NA or some indication of failure for models that cause an error
+  })
+}
+
+# extract coefficients with confidence intervals
+safe_tidy <- possibly(
+  ~ broom.mixed::tidy(.x, conf.int = TRUE) %>% mutate(model_name = .y), 
+  otherwise = NULL
+)
+
+rearrange_terms_fun <- function(expression) {
+  # split string
+  terms <- unlist(strsplit(expression, " \\+ "))
+
+  # also trim whitespace
+  terms <- trimws(terms)
+
+  # define sections
+  gdd_terms <- terms[grepl("gdd", terms) & !grepl(":", terms)]
+  interaction_terms <- terms[grepl("×", terms) & grepl("gdd", terms)]
+  cdd_terms <- terms[grepl("cdd", terms) & !grepl(":", terms)]
+  other_terms <- setdiff(terms, c(gdd_terms, interaction_terms, cdd_terms))
+
+  # reorder terms
+  reordered_terms <- c(gdd_terms, cdd_terms, interaction_terms, other_terms)
+
+  # combine back into string
+  paste(reordered_terms, collapse = " + ")
+}
+
+autoregression_simple <- readRDS(paste0(location, "/01_own_data/autoregression_simple.rds"))
+random_simple <- readRDS(paste0(location, "/01_own_data/random_simple.rds"))
+
+data <- readRDS(paste0(location, "/01_own_data/data_unscaled_", species, "_", gsub (" ", "_", phase), ".rds")) %>%
+  rename_fun() %>%
+  mutate(RELIEF = factor(RELIEF))
+```
+
+## Effect shape of temperature
+
+```{r load-temp-test, eval=TRUE}
+temp_test <- list.files(path = paste0(location, "/01_own_data/output_data"),
+                        pattern = sprintf("^temp_test.*_%s_%s\\.rds$", species, gsub(" ", "_", phase)),
+                   full.names = TRUE) %>%
+  lapply(readRDS)
+
+temp_test_models <- temp_test %>%
+  list_flatten() %>%
+  rbind() %>%
+  as.data.frame() %>%
+  pivot_longer(cols = 1:ncol(.), names_to = "model_name", values_to = "model")
+```
+
+```{r load-ref-simp, eval=TRUE}
+ref_simp <- list.files(path = paste0(location, "/01_own_data/output_data"),
+                        pattern = sprintf("^ref_simp.*_%s_%s\\.rds$", species, gsub(" ", "_", phase)),
+                   full.names = TRUE) %>%
+  lapply(readRDS)
+
+ref_simp_models <- ref_simp %>%
+  list_flatten() %>%
+  rbind() %>%
+  as.data.frame() %>%
+  pivot_longer(cols = 1:ncol(.), names_to = "model_name", values_to = "model")
+```
+
+```{r load-reference-comp, eval=TRUE}
+ref_dredge <- list.files(path = paste0(location, "/01_own_data/output_data"),
+                        pattern = sprintf("^ref_dredge.*_%s_%s\\.rds$", species, gsub(" ", "_", phase)),
+                   full.names = TRUE) %>%
+  lapply(readRDS)
+
+ref_dredge_models <- ref_dredge %>%
+  list_flatten() %>%
+  rbind() %>%
+  as.data.frame() %>%
+  pivot_longer(cols = 1:ncol(.), names_to = "model_name", values_to = "model")
+```
+
+```{r bind-ref, eval=TRUE}
+all_ref <- bind_rows(temp_test_models, ref_simp_models, ref_dredge_models)
+```
+
+```{r extract-temp-test, eval=TRUE}
+results_temp_test <- all_ref %>%
+  filter(map_lgl(model, ~ !is.null(.x))) %>%
+  mutate(tidy = map2(model, model_name, safe_tidy), # extract coefficients and p-values
+         RMSE = map(model, ~sqrt(mean(.x$residuals^2))), # extract RMSE
+         cAIC = map(model, ~fun_get_caic(.x)), # extract cAIC
+         family = case_when(
+           str_detect(model_name, "_a") ~ "a",
+           str_detect(model_name, "_b") ~ "b",
+           str_detect(model_name, "_c") ~ "c",
+           str_detect(model_name, "_d") ~ "d",
+           str_detect(model_name, "_e") ~ "e",
+           str_detect(model_name, "_f") ~ "f",
+           TRUE ~ "other"),
+         calls = map(model, ~deparse(.x[["call"]]) %>% paste(collapse = " ")) %>% as.character(), # extract calls
+         fixed_effects = map(model, ~deparse(.x[["terms"]]) %>% paste(collapse = " ")) %>% as.character(), # extract fixed effects
+         random_effects = map(model, ~.x[["call"]][["random"]]) %>% as.character(),
+         collinearity = map(model, ~check_collinearity(.x))) # extract random effects
+```
+
+```{r forrest-fun}
+forrest_fun <- function(data, filter_string, facet, rows) {
+  filtered_data <- data %>%
+    filter(
+      !term %like% "sd",
+      !term %like% "cor",
+      !term %like% "Intercept",
+      str_detect(model_name, filter_string)
+    ) %>%
+    arrange(term) %>%
+    mutate(
+      term = factor(term, levels = unique(term)),
+      label = factor(label, levels = unique(label)),
+      significance = factor(ifelse(p.value < 0.05, "significant", "not significant"), 
+                            levels = c("significant", "not significant"))
+    )
+  
+  ggplot(filtered_data, aes(x = estimate, y = label)) +
+    geom_vline(xintercept = 0, linetype = "dashed", size = 1, colour = "grey") +
+    geom_pointrange(aes(xmin = conf.low, xmax = conf.high, colour=significance), 
+                    position=position_jitter(width=0.5), shape=21) +
+    scale_colour_manual(values = c("significant" = "#008B00", "not significant" = "grey")) +
+    guides(colour = guide_legend(title = NULL)) +
+    facet_wrap(as.formula(paste0("~", facet)), scales = "free", nrow = rows) +
+    ylab("") +
+    xlab("Estimate") +
+    theme(panel.border = element_rect(color = "grey", fill = NA, size = 0.4)) +
+    theme_report(legend.position = "top", angle = 90)
+}
+```
+
+```{r fig-temp-test-forrest, fig.cap = "Coefficient estimate and standard error per temperature term for random intercept and random slope and random intercept models.", eval=TRUE}
+#| tbl-cap: Comparison of parameters across models with estimate, standard error, t-value and p-value
+
+# extract coefficients and p-values
+tidy <- results_temp_test %>%
+  select(tidy, family) %>%
+  unnest(tidy) %>%
+  mutate(label = label_fun_sim(term, "short")) %>% 
+  select(model_name, label, family, p.value, conf.low, estimate, conf.high, std.error, term) %>%
+  mutate(type = case_when(term %like% ")1" ~ "linear",
+                          term %like% ")2" ~ "quadratic",
+                          TRUE ~ "other"))
+
+forrest_fun(tidy, "temp_test", "type", 2)
+```
+
+```{r tbl-temp-test-coefficients, eval=TRUE}
+#| tbl-cap: Estimate, standard error, t-value and p-value of temperature terms.
+
+table <- tidy %>%
+  mutate_if(is.numeric, round, 4) %>%
+  filter(!str_detect(term, "Intercept|Observation|sd"),
+         str_detect(model_name, "temp_test")) %>%
+  arrange(family) %>% 
+    datatable(filter = 'top', options = list(scrollX = TRUE, pageLength = 5, extenstions="Buttons", dom = 'Bfrtip', buttons = "print"), rownames=FALSE)
+table
+```
+
+
+## Global model variations
+
+```{r load-objects}
+all_models <- list.files(path = paste0(location, "/01_own_data/output_data"),
+                    pattern = sprintf("^dredge_(.*?)_%s_%s\\.rds$", species, gsub(" ", "_", phase)),
+                    full.names = TRUE) %>%
+  setNames(gsub("^dredge_(.*?)\\.rds", "\\1", basename(.))) %>%
+  lapply(readRDS)
+```
+
+### Model variations
+
+```{r variations}
+variations_d4 <- map_df(all_models, ~ .x[["dredge_result_d4"]] %>%
+                          as.data.frame() %>%
+                          mutate(model_name=.x[["model_name"]]) %>%
+                          mutate_if(is.numeric, signif, 3) %>% 
+                          select(model_name, cAIC, delta, weight, RMSE, logLik, `(Intercept)`, contains("GDD"), everything()))
+
+
+variations_d2 <- map_df(all_models, ~ .x[["dredge_result_d2"]] %>%
+                          as.data.frame() %>%
+                          mutate(model_name=.x[["model_name"]]) %>%
+                          mutate_if(is.numeric, signif, 3) %>% 
+                          select(model_name, cAIC, delta, weight, RMSE, logLik, `(Intercept)`, contains("GDD"), everything()))
+```
+
+```{r tbl-variations}
+#| tbl-cap: Number of equally or almost equally informative conservative model variations and maximum model weights (Δ cAIC < 4 and < 2).
+
+weightd2 <- variations_d2 %>%
+  group_by(model_name) %>%
+  #filter(model_name == "con") %>%
+  summarize(max_weight2 = max(weight)) %>%
+  select(-model_name)
+
+weightd4 <- variations_d4 %>%
+  group_by(model_name) %>% 
+  #filter(model_name == "con") %>%
+  summarize(max_weight4 = max(weight)) %>%
+  select(-model_name)
+
+# summarize conservative model variations
+con_var <- variations_d4 %>%
+  group_by(model_name) %>% 
+  #filter(model_name =="con") %>%
+  summarize(SPECIES_SHORT = species,
+            d4 = sum(delta <4),
+            d2 = sum(delta <2)) %>%
+  bind_cols(weightd4, weightd2)
+
+table <- con_var %>%
+  select(-SPECIES_SHORT) %>%
+  datatable(rownames=FALSE, options = list(scrollX = TRUE, pageLength = 5),
+            colnames = c('number of models (Δ < 4)' = "d4",
+                         'number of models (Δ < 2)' = "d2",
+                         'maximum weight (Δ < 4)' = "max_weight4",
+                         'maximum weight (Δ < 2)' = "max_weight2"))
+table
+```
+
+```{r tbl-d4-models}
+#| tbl-cap: Model variations of the global model with delta cAIC < 4. A "+" means the term is included but the estimate is not shown.
+
+table <- variations_d4 %>%
+  datatable(filter = 'top', options = list(scrollX = TRUE, pageLength = 5), rownames=FALSE)
+table
+```
+
+```{r tbl-best-models}
+#| tbl-cap: The three best models of the global model.
+best <- list.files(path = paste0(location, "/01_own_data/output_data"),
+                   pattern = sprintf("^best_(.*?)_%s_%s\\.rds$", species, gsub(" ", "_", phase)),
+                   full.names = TRUE) %>%
+    setNames(nm = sapply(basename(.), function(x) {
+    parts <- unlist(strsplit(x, "_"))
+    paste(parts[1:2], collapse = "_")
+  })) %>%
+  lapply(readRDS)
+
+best_models <- best %>%
+  flatten() %>%
+  rbind() %>%
+  as.data.frame() %>% 
+  pivot_longer(cols = everything(), names_to = "model_name", values_to = "model")
+
+best_calls <- best_models %>% 
+  mutate(calls = map(model, ~deparse(.x[["call"]]) %>% paste(collapse = " ")) %>% as.character(), # extract calls
+         fixed_effects = map(model, ~deparse(.x[["terms"]]) %>% paste(collapse = " ")) %>% as.character(), # extract fixed effects
+         random_effects = map(model, ~.x[["call"]][["random"]]) %>% as.character()) %>% # extract random effects
+  select(model_name, fixed_effects, random_effects) %>%
+  mutate(fixed_effects = map_chr(fixed_effects, ~label_stats_fun(.x, label_table)))
+
+best_calls %>%
+  datatable(filter = 'top', options = list(scrollX = TRUE, pageLength = 5, dom = 'Bfrtip'), rownames=FALSE)
+```
+
+```{r tbl-parsimonious}
+parsimonious_models <- map(all_models, ~ keep(.x, .p = str_detect(names(.x), "parsimonious"))) %>%
+  list_flatten() %>% # flatten list two times
+  list_flatten() %>%
+  enframe() %>%
+  rename(model = value, model_name = name) %>%
+  mutate(model_name = case_when(model_name %like% "a_" & model_name %like% "d4" ~ "parsimonious_a_d4",
+                                model_name %like% "a_" & model_name %like% "d2" ~ "parsimonious_a_d2",
+                                model_name %like% "b_" & model_name %like% "d4" ~ "parsimonious_b_d4",
+                                model_name %like% "b_" & model_name %like% "d2" ~ "parsimonious_b_d2",
+                                model_name %like% "c_" & model_name %like% "d2" ~ "parsimonious_c_d2",
+                                model_name %like% "c_" & model_name %like% "d4" ~ "parsimonious_c_d4",
+                                model_name %like% "d_" & model_name %like% "d2" ~ "parsimonious_d_d2",
+                                model_name %like% "d_" & model_name %like% "d4" ~ "parsimonious_d_d4",
+                                model_name %like% "e_" & model_name %like% "d2" ~ "parsimonious_e_d2",
+                                model_name %like% "e_" & model_name %like% "d4" ~ "parsimonious_e_d4",
+                                model_name %like% "f_" & model_name %like% "d2" ~ "parsimonious_f_d2",
+                                model_name %like% "f_" & model_name %like% "d4" ~ "parsimonious_f_d4",
+                                TRUE ~ model_name)) %>%
+  group_by(model_name) %>%
+  mutate(suffix = letters[row_number()]) %>%
+  ungroup() %>% 
+  mutate(model_name = paste0(model_name, suffix))
+  
+parsimonious_calls <- parsimonious_models %>% 
+  mutate(calls = map(model, ~deparse(.x[["call"]]) %>% paste(collapse = " ")) %>% as.character(), # extract calls
+         fixed_effects = map(model, ~deparse(.x[["terms"]]) %>% paste(collapse = " ")) %>% as.character(), # extract fixed effects
+         random_effects = map(model, ~.x[["call"]][["random"]]) %>% as.character()) %>% # extract random effects
+  select(model_name, fixed_effects, random_effects) %>%
+  mutate(fixed_effects = map_chr(fixed_effects, ~label_stats_fun(.x, label_table)))
+
+parsimonious_calls %>%
+  datatable(filter = 'top', options = list(scrollX = TRUE, pageLength = 5, dom = 'Bfrtip'), rownames=FALSE)
+```
+
+### Parameter weights
+
+```{r fig-mumln-weight-all, fig.width= 15, fig.height=8, fig.cap="Sum of model weights (relative importance value) over all models."}
+plot_weightall <- map_df(all_models, ~ .x$summary_weight_all %>%
+                          as_tibble() %>%
+                          mutate(WEIGHT = as.numeric(WEIGHT)),
+                        .id = "model_id") %>%
+  mutate(category = label_fun_sim(PARAMETER, "category_c2"),
+         PARAMETER_ABBR = label_fun_sim(PARAMETER, "short"),
+         PARAMETER = label_fun_sim(PARAMETER, "full"),
+         DELTA = "ALL")
+
+ggplot(plot_weightall, aes(x = model_id, y = PARAMETER_ABBR, fill=WEIGHT)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "white", mid = "grey", high = "#9CB51D", midpoint = 0.8, limit = c(0, 1), na.value = NA) +
+  geom_text(aes(label = round(WEIGHT, 2)), size = 3, vjust = 0, colour = "#4F4F4F") +
+  xlab("Model") +
+  ylab("Parameter") +
+  theme_report()+
+  theme(axis.text.x = element_text(hjust = 0.5))
+```
+
+```{r fig-mumin-weights-d4, fig.width=15, fig.height=8, fig.cap="Sum of model weights (relative importance value) over models with delta cAIC < 4."}
+plot_weightd4 <- map_df(all_models, ~ .x$summary_weight_d4 %>%
+                          as_tibble() %>%
+                          mutate(WEIGHT = as.numeric(WEIGHT)),
+                        .id = "model_id") %>%
+  mutate(category = label_fun_sim(PARAMETER, "category_c2"),
+         PARAMETER_ABBR = label_fun_sim(PARAMETER, "short"),
+         PARAMETER = label_fun_sim(PARAMETER, "full"),
+         DELTA = "D4")
+
+ggplot(plot_weightd4, aes(x = model_id, y = PARAMETER_ABBR, fill=WEIGHT)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "white", mid = "grey", high = "#9CB51D", midpoint = 0.8, limit = c(0, 1), na.value = NA) +
+  geom_text(aes(label = round(WEIGHT, 2)), size = 3, vjust = 0, colour = "#4F4F4F") +
+  xlab("Model") +
+  ylab("Parameter") +
+  theme_report()+
+  theme(axis.text.x = element_text(hjust = 0.5))
+```
+
+```{r fig-mumln-weight-d2, fig.width= 15, fig.height=8, fig.cap="Sum of model weights (relative importance value) over models with delta cAIC < 2."}
+plot_weightd2 <- map_df(all_models, ~ .x$summary_weight_d2 %>%
+                          as_tibble() %>%
+                          mutate(WEIGHT = as.numeric(WEIGHT)),
+                        .id = "model_id") %>%
+  mutate(category = label_fun_sim(PARAMETER, "category_c2"),
+         PARAMETER_ABBR = label_fun_sim(PARAMETER, "short"),
+         PARAMETER = label_fun_sim(PARAMETER, "full"),
+         DELTA = "D2")
+
+ggplot(plot_weightd2, aes(x = model_id, y = PARAMETER_ABBR, fill=WEIGHT)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "white", mid = "grey", high = "#9CB51D", midpoint = 0.8, limit = c(0, 1), na.value = NA) +
+  geom_text(aes(label = round(WEIGHT, 2)), size = 3, vjust = 0, colour = "#4F4F4F") +
+  xlab("Model") +
+  ylab("Parameter") +
+  theme_report()+
+  theme(axis.text.x = element_text(hjust = 0.5))
+```
+
+```{r rm-large-objects}
+rm(all_models)
+```
+
+## Model comparison
+
+```{r load-null}
+ref_null <- list.files(path = paste0(location, "/01_own_data/output_data"),
+                        pattern = sprintf("^ref_null.*_%s_%s\\.rds$", species, gsub(" ", "_", phase)),
+                   full.names = TRUE) %>%
+  lapply(readRDS)
+
+ref_null_models <- ref_null %>%
+  list_flatten() %>%
+  rbind() %>%
+  as.data.frame() %>%
+  pivot_longer(cols = 1:ncol(.), names_to = "model_name", values_to = "model")
+```
+
+```{r load-global-models, include=FALSE}
+global <- list.files(path = paste0(location, "/01_own_data/output_data/"),
+                     pattern = paste0("global.*_", species, "_", gsub(" ", "_", phase), "\\.rds$"),
+                     full.names = TRUE) %>%
+  setNames(nm = sapply(basename(.), function(x) {
+    parts <- unlist(strsplit(x, "_"))
+    paste(parts[1:2], collapse = "_")
+  })) %>%
+  lapply(readRDS)
+
+global_models <- global %>%
+  rbind() %>%
+  as.data.frame() %>%
+  pivot_longer(cols = 1:ncol(.), names_to = "model_name", values_to = "model")
+```
+
+```{r species-specific-manual-models, echo=TRUE}
+
+# nest data set
+manual_models_input <- data %>%
+  nest()
+
+# save to file for evaluation of manual models in the template
+saveRDS(manual_models_input, paste0(location, "/01_own_data/output_data/manual_models_", species, "_", gsub (" ", "_", phase), ".rds"))
+
+# source manual models to be evaluated within template
+source(paste0(location, "/5_manual_", species, "_", gsub (" ", "_", phase), ".R"), echo=TRUE, max.deparse.length = 5000)
+
+# format manual models to fit the data frame structure
+manual_models <- manual_models %>%
+  pivot_longer(cols = 2:ncol(.), names_to = "model_name", values_to = "model") %>% 
+  filter(map_lgl(model, ~ !is.null(.x$result))) %>%
+  mutate(model = map(model, "result"))
+```
+
+```{r stabilize-models}
+#re-evaluate models before extracting tidy to avoid problems with random effect intervals induced by storing models in a DF
+refit_lme <- function(x) {
+  if (!inherits(x, "lme")) return(x)
+
+  if (is.character(x$apVar)) {
+    call <- x$call
+    call$data <- x$data # make sure the model calls the correct data, if softcoded in the original model
+    x <- eval(call, envir = parent.frame())
+  }
+
+  x
+}
+
+fixed_a <- readRDS(paste0(location, "/01_own_data/output_data/",
+                          "fixed_a_", species, "_", gsub(" ", "_", phase), ".rds"))
+fixed_b <- readRDS(paste0(location, "/01_own_data/output_data/",
+                          "fixed_b_", species, "_", gsub(" ", "_", phase), ".rds"))
+fixed_c <- readRDS(paste0(location, "/01_own_data/output_data/",
+                          "fixed_c_", species, "_", gsub(" ", "_", phase), ".rds"))
+fixed_d <- readRDS(paste0(location, "/01_own_data/output_data/",
+                          "fixed_d_", species, "_", gsub(" ", "_", phase), ".rds"))
+fixed_e <- readRDS(paste0(location, "/01_own_data/output_data/",
+                          "fixed_e_", species, "_", gsub(" ", "_", phase), ".rds"))
+```
+
+```{r bind-models-and-extract, include=TRUE, echo=TRUE}
+#| code-fold: true
+
+# The values for the random slope models are likely erroneous, because the functions for cAIC and conditional Log Likelihood return an error, but also a value.
+
+models <- bind_rows(manual_models, ref_simp_models, ref_dredge_models, temp_test_models, ref_null_models, global_models, best_models, parsimonious_models
+                    ) %>%
+  filter(map_lgl(model, ~ !is.null(.x))) %>% # filter failed models
+  mutate(model = map(model, ~refit_lme(.x)), # stabilize models
+         tidy = map2(model, model_name, safe_tidy), # extract coefficients and p-values
+         augment = map2(model, model_name, ~{ # extract fitted values, residuals, fixed effects without data that is not contained in the respective model
+           terms <- all.vars(formula(.x))[-1]  # Extract terms and remove response variable
+           broom.mixed::augment(.x) %>%
+           select(all_of(terms), METEO_ID, year, SPECIES_SHORT, .fitted, .resid, .fixed) %>%
+           mutate(model_name = .y)
+           }),
+         terms = map(model, ~all.vars(formula(.x))[-1]),
+         std_random = map(model, ~safely(~ {
+           intervals(.x)$reStruct %>%
+             unlist() %>%
+             as.data.frame() %>%
+             rename(VALUE = 1) %>%
+             rownames_to_column("PARAMETER")})(.x)$result), # calculate and extract standard deviation of random effects
+         res_random = (res_random = map(model, ~.x$sigma)),
+         RMSE = map(model, ~sqrt(mean(.x$residuals^2))), # extract RMSE
+         cAIC = map(model, ~fun_get_caic(.x)), # extract cAIC
+         logLik = map(model, ~fun_get_log(.x)), # extract logLik
+         R2 = map(model, ~r2(.x) %>% enframe() %>% mutate(value=as.numeric(value)) %>% pivot_wider(names_from = "name", values_from = "value")) # extract R2
+         ) %>%
+  unnest(cAIC, logLik, RMSE, R2) %>% 
+    mutate(coef = map(model, ~coef(.x)),
+           terms_count = map(coef, ~ncol(.x)+1),
+           RMSE = as.numeric(RMSE),
+           delta_total_cAIC = cAIC - min(cAIC),
+           collinearity = map(model, ~check_collinearity(.x))) %>%
+  # add family and type
+  mutate(type = case_when(str_detect(model_name, "ref_null") ~ "null model",
+                          str_detect(model_name, "temp_test") ~ "effect shape",
+                          str_detect(model_name, "ref_simp") ~ "simple reference model",
+                          str_detect(model_name, "ref_imp") ~ "improved reference model",
+                          str_detect(model_name, "ref_dredge") ~ "dredge reference model",
+                          str_detect(model_name, "best") ~ "best model",
+                          str_detect(model_name, "global") ~ "global model",
+                          str_detect(model_name, "pars") ~ "parsimonious model",
+                          TRUE ~ "other"),
+         family = case_when(
+           str_detect(model_name, "_a") ~ "a",
+           str_detect(model_name, "_b") ~ "b",
+           str_detect(model_name, "_c") ~ "c",
+           str_detect(model_name, "_d") ~ "d",
+           str_detect(model_name, "_e") ~ "e",
+           str_detect(model_name, "_f") ~ "f",
+           str_detect(model_name, "_null") ~ "null",
+           TRUE ~ "other"))
+```
+
+```{r extract-results, include=TRUE, echo=TRUE}
+#| code-fold: true
+
+# extract RMSE
+selection_parameters <- models %>% 
+  select(-tidy, -augment, -data, -terms) %>% 
+  mutate(calls = map(model, ~deparse(.x[["call"]]) %>% paste(collapse = " ")) %>% as.character(), # extract calls
+         fixed_effects = map(model, ~deparse(.x[["terms"]]) %>% paste(collapse = " ")) %>% as.character(), # extract fixed effects
+         random_effects = map(model, ~.x[["call"]][["random"]]) %>% as.character()) %>% # extract random effects
+  select(model_name, RMSE, cAIC, R2_conditional, R2_marginal, logLik, terms_count, calls, fixed_effects, random_effects, family, type) %>%
+  unnest(RMSE, cAIC, logLik, terms_count) %>%
+  mutate(d.cAIC_absolute = cAIC - min(cAIC)) %>% 
+  group_by(family, type) %>%
+  # add delta value per group
+  mutate(d.cAIC_group = cAIC - min(cAIC),
+         d.RMSE_group = RMSE - min(RMSE)) %>% 
+  ungroup()
+
+# extract coefficients and p-values
+tidy <- models %>% select(tidy) %>% unnest(tidy)
+
+# extract fitted, fixed and residuals
+augment <- models %>% select(augment, family, type) %>% unnest(augment)
+
+# extract standard deviation of random effects
+std_random <- models %>% select(model_name, std_random) %>% unnest(std_random) %>% pivot_wider(names_from = PARAMETER, values_from = VALUE)
+
+res_random <- models %>% select(model_name, res_random) %>% mutate(res_random = as.numeric(res_random))
+
+multicol <- models  %>% select(model_name, collinearity) %>% unnest(collinearity)
+```
+
+### Model overview
+
+```{r fig-plot-model-selection-parameters, fig.width=10, fig.height=6, fig.cap="Comparison of model selection parameters across models."}
+ggplot(selection_parameters %>% filter(!str_detect(model_name, "test")) %>% pivot_longer(cols = c(cAIC, RMSE, logLik), names_to = "selection_parameter", values_to = "value"),
+       aes(x = model_name, y = value)) +
+  geom_point() +
+ylab("Parameter value") +
+xlab("Model name") +
+facet_wrap(~selection_parameter, scales = "free_y", ncol=1) +
+theme_report(angle=90)
+```
+
+
+```{r tbl-extract-calls}
+#| tbl-cap: Summary of model calls, fixed effects, random effects, RMSE and cAIC.
+
+datatable(selection_parameters %>%
+            arrange(cAIC) %>% 
+            select(model_name, cAIC, RMSE, fixed_effects, random_effects) %>%
+            mutate(fixed_effects = map_chr(fixed_effects, ~label_stats_fun(.x, label_table))) %>%
+            mutate_if(is.numeric, round, 2),  filter = 'top', options = list(scrollX = TRUE, pageLength = 10, extenstions="Buttons", dom = 'Bfrtip',
+    buttons = "print"), rownames=FALSE)
+```
+
+### Coefficients
+
+```{r coefficient-tables}
+coeff_table <- tidy %>%
+  mutate_if(is.numeric, signif, digits = 3) %>%
+  mutate(visual = case_when(estimate > 0 & p.value <= 0.05 ~ "\U1F87D",
+                            estimate > 0 & p.value >= 0.05 ~ "\U1F865",
+                            estimate < 0 & p.value <= 0.05 ~ "\U1F87E",
+                            estimate < 0 & p.value >= 0.05 ~ "\U1F866"),
+         category = label_fun_sim(term, "category_c2"),
+         label = label_fun_sim(term, "short"),
+         SPECIES = species) %>%
+    select(category, label, model_name, visual, conf.low, estimate, conf.high, std.error, statistic, p.value, term, SPECIES)
+
+write_csv(coeff_table, paste0(location, "/01_own_data/output_data/table_", species, "_", gsub(" ", "_", phase), ".csv"))
+```
+
+
+### Random effects
+
+```{r fig-standard-deviation-random, fig.width=12, fig.height= 4, fig.cap="Standard deviation of random effects for each model."}
+ggplot(std_random, aes(x = model_name, y = METEO_ID.est., group = model_name)) +
+  geom_point() +
+  geom_errorbar(aes(ymin = METEO_ID.lower, ymax = METEO_ID.upper), width = 0.2) +
+  ylab("Standard deviation") +
+  xlab("Model name") +
+  theme_report(angle=90)
+```
+
+```{r tbl-standard-deviation-random}
+#| tbl-cap: Standard deviation of random effects for each model.
+
+table <- std_random %>%
+  mutate_if(is.numeric, signif, 3) %>%
+  datatable(rownames=FALSE, options = list(scrollX = TRUE, pageLength = 5))
+table
+```
+
+```{r fig-residual-random, fig.width=12, fig.height= 4, fig.cap="Residual of random effects for each model."}
+ggplot(data=res_random %>% filter(!str_detect(model_name, "test")), aes(x = model_name, y = res_random)) +
+  geom_point() +
+  theme_report(angle=90)
+```
+
+```{r tbl-residual-random}
+#| tbl-cap: Residual of random effects for each model.
+
+table <- res_random %>%
+  filter(!str_detect(model_name, "test")) %>%
+  mutate_if(is.numeric, signif, 3) %>%
+  datatable(rownames=FALSE, options = list(scrollX = TRUE, pageLength = 5))
+table
+```
+
+
+```{r save-output}
+saveRDS(bind_rows(plot_weightd2, plot_weightd4, plot_weightall) %>% ungroup(), paste0(location, "/01_own_data/output_data/weights_", species, "_", gsub(" ", "_", phase), ".rds"))
+
+saveRDS(con_var, paste0(location, "/01_own_data/output_data/con_variations_", species, "_", gsub(" ", "_", phase), ".rds"))
+
+saveRDS(results_temp_test %>% mutate(SPECIES_SHORT = species) %>% ungroup (), paste0(location, "/01_own_data/output_data/results_temp_test_", species, "_", gsub(" ", "_", phase), ".rds"))
+
+saveRDS(models %>% mutate(SPECIES_SHORT = species) %>% ungroup(), paste0(location, "/01_own_data/output_data/models_", species, "_", gsub(" ", "_", phase), ".rds"))
+
+augment <- augment %>%  mutate(across(where(is.matrix), ~ .[,1]))
+saveRDS(augment, paste0(location, "/01_own_data/output_data/augment_", species, "_", gsub(" ", "_", phase), ".rds"))
+
+saveRDS(multicol %>% ungroup(), paste0(location, "/01_own_data/output_data/multicollinearity_", species, "_", gsub(" ", "_", phase), ".rds"))
+
+saveRDS(selection_parameters %>% mutate(SPECIES_SHORT = species) %>% ungroup(), paste0(location, "/01_own_data/output_data/selection_parameters_", species, "_", gsub(" ", "_", phase), ".rds"))
+```

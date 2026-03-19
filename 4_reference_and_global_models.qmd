@@ -1,0 +1,497 @@
+---
+output: html_document
+editor_options: 
+  chunk_output_type: inline
+bibliography: references.bib
+execute:
+    freeze: false
+    cache: false
+---
+
+# Models
+
+```{r source, include=FALSE, eval=TRUE}
+location <- paste0(getwd())
+source(paste0("00_helpers/setup.R")) #common libraries and custom functions
+source(paste0("00_helpers/species_and_phases.R"))
+
+lib_modelling <- c(
+  "nlme",
+  "MuMIn",
+  "cAIC4"
+  )
+package_fun(lib_modelling, "modelling")
+
+fun_get_caic <- function(x) {
+  tryCatch({
+    cAIC(x)$caic # Accessing the specific value from the cAIC function
+  }, error = function(e) {
+    NA # Return NA or some indication of failure for models that cause an error
+  })
+}
+```
+
+This section describes the modelling process and the model diagnostics. For each model type we fitted all considered temperature variables (**family**), denoted from a-e (`r rename_param[1:5]`).
+
+## Technical implementation
+
+Random effects as well as autoregressive parameters for all models and complex fixed effects for the global models were stored in objects and supplied to the different models.
+
+### Random effects
+
+In all models the grouping variable METEO_ID was used. Like for leaf unfolding, nested groupings to account for different observers were not possible due to insufficient observer levels within the same time series.
+
+```{r random-simple, echo=TRUE, filename="Random effect.", eval=TRUE}
+random_simple <- as.formula(~ 1 | METEO_ID)
+saveRDS(random_simple, paste0(location, "/01_own_data/random_simple.rds"))
+```
+
+### Autoregressive parameter
+
+An autoregressive parameter was used to account for the temporal autocorrelation in the residuals. The parameter was estimated for each METEO_ID.
+
+```{r autoregressive-parameter, echo=TRUE, filename="Autoregressive parameter.", eval=TRUE}
+autoregression_simple <- corAR1(form = ~ year | METEO_ID)
+saveRDS(autoregression_simple, paste0(location, "/01_own_data/autoregression_simple.rds"))
+```
+
+## Null models
+
+Null models use the mean day of year of leaf colouring.
+
+```{r generate-null-models, echo=TRUE, eval=TRUE}
+for (phase in phase_list) {
+  for (species in species_list) {
+    
+    data <- readRDS(paste0(location, "/01_own_data/data_unscaled_", species, "_", gsub(" ", "_", phase), ".rds")) %>%
+      rename_fun() %>%
+      filter(complete.cases(.)) %>%
+      mutate(RELIEF = factor(RELIEF),
+             SOCIAL_SITUATION = factor(SOCIAL_SITUATION))
+    
+    random_simple <- readRDS(paste0(location, "/01_own_data/random_simple.rds"))
+    autoregression_simple <- readRDS(paste0(location, "/01_own_data/autoregression_simple.rds"))
+    
+    models <- list(
+      ref_null_int = tryCatch(
+        lme(fixed = leaf_colouring ~ 1, 
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL)
+      )
+   
+      if (!is.null(models)) {
+        saveRDS(models, paste0(location, "/01_own_data/output_data/ref_null_", species, "_", gsub(" ", "_", phase), ".rds"))
+      } else {
+        message("Something for ", species, " ", phase, " failed.")
+      }
+    }
+  }
+```
+
+## Reference models
+
+I first tested whether each temperature parameter is linear or polynomial (**temperature test;** "temp_test"). I then accordingly specified **simple reference** models ("ref_simp"), without ("int") and with a random slope ("slo"), which contain only one temperature term, and **improved reference** models ("ref_imp"), which include the best possible specification of temperature with two temperature terms. They serve as a contrast for models with additional parameters such as tree or stand height.
+
+```{r generate-temp-test-models, echo=TRUE, eval=TRUE}
+for (phase in phase_list) {
+  for (species in species_list) {
+    
+    data <- readRDS(paste0(location, "/01_own_data/data_unscaled_", species, "_", gsub(" ", "_", phase), ".rds")) %>%
+      rename_fun() %>%
+      filter(complete.cases(.)) %>%
+      mutate(RELIEF = factor(RELIEF),
+             SOCIAL_SITUATION = factor(SOCIAL_SITUATION))
+    
+    models <- list(
+      # a
+      temp_test_a_int = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.A, degree = 2), 
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      temp_test_a_slo = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.A, degree = 2), 
+            random = ~ 1 + T.A | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      # b
+      temp_test_b_int = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.B, degree = 2), 
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      temp_test_b_slo = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.B, degree = 2), 
+            random = ~ 1 + T.B | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      # c
+      temp_test_c_int = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.C, degree = 2), 
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      temp_test_c_slo = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.C, degree = 2), 
+            random = ~ 1 + T.C | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      # d
+      temp_test_d_int = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.D, degree = 2), 
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      temp_test_d_slo = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.D, degree = 2), 
+            random = ~ 1 + T.D | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      # e
+      temp_test_e_int = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.E, degree = 2),
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+
+      temp_test_e_slo = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.E, degree = 2),
+            random = ~ 1 + T.E | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL)
+      )
+   
+      if (!is.null(models)) {
+        saveRDS(models, paste0(location, "/01_own_data/output_data/temp_test_", species, "_", gsub(" ", "_", phase), ".rds"))
+      } else {
+        message("Something for ", species, " ", phase, " failed.")
+      }
+    }
+  }
+```
+
+```{r generate-simple-reference-models, echo=TRUE, eval=TRUE}
+for (phase in phase_list) {
+  for (species in species_list) {
+    
+    data <- readRDS(paste0(location, "/01_own_data/data_unscaled_", species, "_", gsub(" ", "_", phase), ".rds")) %>%
+      rename_fun() %>%
+      filter(complete.cases(.)) %>%
+      mutate(RELIEF = factor(RELIEF),
+             SOCIAL_SITUATION = factor(SOCIAL_SITUATION))
+    
+    random_simple <- readRDS(paste0(location, "/01_own_data/random_simple.rds"))
+    autoregression_simple <- readRDS(paste0(location, "/01_own_data/autoregression_simple.rds"))
+    
+    models <- list(
+      ref_simp_a_int = tryCatch(
+        lme(fixed = leaf_colouring ~ T.A, 
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      ref_simp_b_int = tryCatch(
+        lme(fixed = leaf_colouring ~ T.B, 
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      ref_simp_c_int = tryCatch(
+        lme(fixed = leaf_colouring ~ T.C, 
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      ref_simp_d_int = tryCatch(
+        lme(fixed = leaf_colouring ~ T.D, 
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      ref_simp_e_int = tryCatch(
+        lme(fixed = leaf_colouring ~ T.E,
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      ref_simp_a_slo = tryCatch(
+        lme(fixed = leaf_colouring ~ T.A,
+            random = ~ 1 + T.A | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+
+      ref_simp_b_slo = tryCatch(
+        lme(fixed = leaf_colouring ~ T.B,
+            random = ~ 1 + T.B | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      ref_simp_c_slo = tryCatch(
+        lme(fixed = leaf_colouring ~ T.C,
+            random = ~ 1 + T.C | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      ref_simp_d_slo = tryCatch(
+        lme(fixed = leaf_colouring ~ T.D,
+            random = ~ 1 + T.D | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      ref_simp_e_slo = tryCatch(
+        lme(fixed = leaf_colouring ~ T.E,
+            random = ~ 1 + T.E | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL)
+      )
+   
+      if (!is.null(models)) {
+        saveRDS(models, paste0(location, "/01_own_data/output_data/ref_simp_", species, "_", gsub(" ", "_", phase), ".rds"))
+      } else {
+        message("Something for ", species, " ", phase, " failed.")
+      }
+    }
+  }
+```
+
+```{r generate-complex-reference-models, echo=TRUE, eval=TRUE}
+for (phase in phase_list) {
+  for (species in species_list) {
+    
+    data <- readRDS(paste0(location, "/01_own_data/data_unscaled_", species, "_", gsub(" ", "_", phase), ".rds")) %>%
+      rename_fun() %>%
+      filter(complete.cases(.)) %>%
+      mutate(RELIEF = factor(RELIEF),
+             SOCIAL_SITUATION = factor(SOCIAL_SITUATION))
+    
+    random_simple <- readRDS(paste0(location, "/01_own_data/random_simple.rds"))
+    autoregression_simple <- readRDS(paste0(location, "/01_own_data/autoregression_simple.rds"))
+    
+    # create reference models
+    models <- list(
+      ref_dredge_a_int = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.A, degree = 2) * poly(T.D, degree = 2), 
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      ref_dredge_b_int = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.B, degree = 2) * poly(T.D, degree = 2),
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      ref_dredge_c_int = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.C, degree = 2) * poly(T.D, degree = 2),
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL),
+      
+      ref_dredge_d_int = tryCatch(
+        lme(fixed = leaf_colouring ~ poly(T.C, degree = 2) * poly(T.E, degree = 2),
+            random = ~ 1 | METEO_ID, data = data, method = "ML", correlation = autoregression_simple),
+        error = function(e) NULL)
+     
+    )
+     
+    for (model_name in names(models)) {
+      model <- models[[model_name]]
+      
+      if (!is.null(model)) {
+      dredge_result <- dredge(model,
+                              rank = list(cAIC = fun_get_caic))
+          
+          ref <- get.models(dredge_result, subset = TRUE, method = "ML") %>% setNames(paste0(model_name, "_", seq_along(.)))
+          
+          saveRDS(ref, paste0(location, "/01_own_data/output_data/",
+                              model_name, "_", species, "_", gsub(" ", "_", phase), ".rds"))
+        } else {
+        message("Model ", model_name, " for ", species, " ", phase, " failed.")
+      }
+    }
+  }
+}
+```
+
+## Global models
+
+Global models are based on the improved reference models and are expanded by one drought, two stand structure, one soil characteristics and multiple topography parameters. A preliminary exploratory model revealed, that an interaction between drought and CDD would be highly significant, but induces multicollinearity. Under the assumption that high and low temperatures are the most important drivers for leaf colouring, the interaction between GDD and CDD was kept in favour of including an interaction with drought.
+
+### Fixed effects
+
+Relief position and the interaction between slope aspect and slope inclination induced multicollinearity for models of Tilia cordata and was therefore removed from all models.
+
+#### Fixed effects A: GDD solstice, fixed CDD
+
+```{r fixed-t-a, echo=TRUE, filename="Loop to generate all fixed effects for a models of all species."}
+for (phase in phase_list) {
+  for (species in species_list) {
+    fixed_effects <- as.formula(leaf_colouring ~
+          T.C + T.E +
+          leaf_unfolding +
+          poly(DROUGHT, degree=3) * poly(AWC, degree=2) +
+          SLOPE_ASPECT_HL + poly(SLOPE_INCLINATION_DEG, degree=2) + TREE_ELEVATION +
+          SOCIAL_SITUATION + poly(TREE_HEIGHT, degree=2) * poly(STAND_HEIGHT, degree=2)
+          )
+    
+    saveRDS(fixed_effects, paste0(location, "/01_own_data/output_data/fixed_a_", species, "_", gsub(" ", "_", phase), ".rds"))
+  }
+}
+```
+
+#### Fixed effects B: GDD solstice, flexible CDD
+
+```{r fixed-t-b, echo=TRUE, filename="Loop to generate all fixed effects for b models of all species."}
+for (phase in phase_list) {
+  for (species in species_list) {
+    fixed_effects <- as.formula(leaf_colouring ~
+          T.C + T.D +
+          leaf_unfolding +
+          poly(DROUGHT, degree=3) * poly(AWC, degree=2) +
+          SLOPE_ASPECT_HL + poly(SLOPE_INCLINATION_DEG, degree=2) + TREE_ELEVATION +
+          SOCIAL_SITUATION + poly(TREE_HEIGHT, degree=2) * poly(STAND_HEIGHT, degree=2)
+          )
+    
+    saveRDS(fixed_effects, paste0(location, "/01_own_data/output_data/fixed_b_", species, "_", gsub(" ", "_", phase), ".rds"))
+  }
+}
+```
+
+#### Fixed effects C: Late GDD, fixed CDD
+
+```{r fixed-t-c, echo=TRUE, filename="Loop to generate all fixed effects for c models of all species."}
+for (phase in phase_list) {
+  for (species in species_list) {
+    fixed_effects <- as.formula(leaf_colouring ~
+          T.B + T.E +
+          leaf_unfolding +
+          poly(DROUGHT, degree=3) * poly(AWC, degree=2) +
+          SLOPE_ASPECT_HL + poly(SLOPE_INCLINATION_DEG, degree=2) + TREE_ELEVATION +
+          SOCIAL_SITUATION + poly(TREE_HEIGHT, degree=2) * poly(STAND_HEIGHT, degree=2)
+          )
+
+    saveRDS(fixed_effects, paste0(location, "/01_own_data/output_data/fixed_c_", species, "_", gsub(" ", "_", phase), ".rds"))
+  }
+}
+```
+
+#### Fixed effects D: Late GDD, flexible CDD
+
+```{r fixed-t-d, echo=TRUE, filename="Loop to generate all fixed effects for d models of all species."}
+for (phase in phase_list) {
+  for (species in species_list) {
+    fixed_effects <- as.formula(leaf_colouring ~
+          T.B + T.D +
+          leaf_unfolding +
+          poly(DROUGHT, degree=3) * poly(AWC, degree=2) +
+          SLOPE_ASPECT_HL + poly(SLOPE_INCLINATION_DEG, degree=2) + TREE_ELEVATION +
+          SOCIAL_SITUATION + poly(TREE_HEIGHT, degree=2) * poly(STAND_HEIGHT, degree=2)
+          )
+
+    saveRDS(fixed_effects, paste0(location, "/01_own_data/output_data/fixed_d_", species, "_", gsub(" ", "_", phase), ".rds"))
+  }
+}
+```
+
+#### Fixed effects E : CDD only
+
+```{r fixed-t-e, echo=TRUE, filename="Loop to generate all fixed effects for e models of all species."}
+for (phase in phase_list) {
+  for (species in species_list) {
+    fixed_effects <- as.formula(leaf_colouring ~
+          T.E +
+          leaf_unfolding +
+          poly(DROUGHT, degree=3) * poly(AWC, degree=2) +
+          SLOPE_ASPECT_HL + poly(SLOPE_INCLINATION_DEG, degree=2) + TREE_ELEVATION +
+          SOCIAL_SITUATION + poly(TREE_HEIGHT, degree=2) * poly(STAND_HEIGHT, degree=2)
+          )
+
+    saveRDS(fixed_effects, paste0(location, "/01_own_data/output_data/fixed_e_", species, "_", gsub(" ", "_", phase), ".rds"))
+  }
+}
+```
+
+### Global model implementation
+
+```{r species-specific-global-models, echo=TRUE, filename="Loop to generate all global models for all species."}
+for (phase in phase_list) {
+  for (species in species_list) {
+    
+    data <- readRDS(paste0(location, "/01_own_data/data_unscaled_", species, "_", gsub(" ", "_", phase), ".rds")) %>%
+      rename_fun() %>%
+      filter(complete.cases(.)) %>%
+      mutate(RELIEF = factor(RELIEF),
+             SOCIAL_SITUATION = factor(SOCIAL_SITUATION))
+
+    fixed_a <- readRDS(paste0(location, "/01_own_data/output_data/fixed_a_", species, "_", gsub(" ", "_", phase), ".rds"))
+    fixed_b <- readRDS(paste0(location, "/01_own_data/output_data/fixed_b_", species, "_", gsub(" ", "_", phase), ".rds"))
+    fixed_c <- readRDS(paste0(location, "/01_own_data/output_data/fixed_c_", species, "_", gsub(" ", "_", phase), ".rds"))
+    fixed_d <- readRDS(paste0(location, "/01_own_data/output_data/fixed_d_", species, "_", gsub(" ", "_", phase), ".rds"))
+    fixed_e <- readRDS(paste0(location, "/01_own_data/output_data/fixed_e_", species, "_", gsub(" ", "_", phase), ".rds"))
+      
+    random_simple <- readRDS(paste0(location, "/01_own_data/random_simple.rds"))
+
+    autoregression_simple <- readRDS(paste0(location, "/01_own_data/autoregression_simple.rds"))
+
+    # a
+      tryCatch({
+      global_a  <- eval(bquote(lme(fixed = fixed_a, random = random_simple, data = data, method = "ML", correlation = autoregression_simple)))
+      saveRDS(global_a, paste0(location, "/01_own_data/output_data/global_a_", species, "_", gsub(" ", "_", phase), ".rds"))
+      }, error = function(e) message("Error in model with global_a for ", species, " ", phase, ": ", e$message))
+
+    # b
+      tryCatch({
+      global_b <- eval(bquote(lme(fixed = fixed_b, random = random_simple, data = data, method = "ML", correlation = autoregression_simple)))
+      saveRDS(global_b, paste0(location, "/01_own_data/output_data/global_b_", species, "_", gsub(" ", "_", phase), ".rds"))
+      }, error = function(e) message("Error in model with global_b for ", species, " ", phase, ": ", e$message))
+    
+    # c
+      tryCatch({
+      global_c <- eval(bquote(lme(fixed = fixed_c, random = random_simple, data = data, method = "ML", correlation = autoregression_simple)))
+      saveRDS(global_c, paste0(location, "/01_own_data/output_data/global_c_", species, "_", gsub(" ", "_", phase), ".rds"))
+      }, error = function(e) message("Error in model with global_c for ", species, " ", phase, ": ", e$message))
+    
+    # d
+      tryCatch({
+      global_d <- eval(bquote(lme(fixed = fixed_d, random = random_simple, data = data, method = "ML", correlation = autoregression_simple)))
+      saveRDS(global_d, paste0(location, "/01_own_data/output_data/global_d_", species, "_", gsub(" ", "_", phase), ".rds"))
+      }, error = function(e) message("Error in model with global_d for ", species, " ", phase, ": ", e$message))
+    
+    # e
+      tryCatch({
+      global_e <- eval(bquote(lme(fixed = fixed_e, random = random_simple, data = data, method = "ML", correlation = autoregression_simple)))
+      saveRDS(global_e, paste0(location, "/01_own_data/output_data/global_e_", species, "_", gsub(" ", "_", phase), ".rds"))
+      }, error = function(e) message("Error in model with global_e for ", species, " ", phase, ": ", e$message))
+    
+  }
+}
+```
+
+### Generation of global model variations
+
+The variations of all global models were created with mumln::dredge. The function was fitted with each global model and set to test all combinations that contained at least one or more temperature terms and equal or fewer than 10 fixed effects in total.
+
+```{r dredge-code, echo=TRUE, filename="Execution of mumln:dredge via an array for all global models."}
+#| eval: FALSE 
+#| file: 4_euler_dredge_all.R
+```
+
+Parameter weights were calculated for all models [@burnham_etal02] for further consideration and the three models with the lowest cAIC (**best models**) and the lowest number of parameters (**parsimonious models**) were extracted for further analysis.
+
+```{r create-species-results-qmd, eval=TRUE}
+for (species in species_list) {
+  for (phase in phase_list) {
+  # Read the template content
+  qmd_content <- readLines(paste0(location, "/5_species_template.qmd"))
+  
+  header <- case_when(species == "FS" ~ "Fagus sylvatica",
+                      species == "LD" ~ "Larix decidua",
+                      species == "TC" ~ "Tilia cordata")
+  
+  # paste species and phase to the template lines
+  qmd_content[11] <- paste0("phase <- \"", phase, "\"")
+  qmd_content[12] <- paste0("species <- \"", species, "\"")
+  qmd_content[15] <- paste0("# ", header)
+  
+  # Define the path for the new .qmd file
+  species_qmd_path <- file.path(paste0(location, "/5_results_", species, "_", gsub(" ", "_", phase) , ".qmd"))
+  
+  # Write the modified content to the new .qmd file
+  writeLines(qmd_content, species_qmd_path)
+  }
+}
+```
+
+## Model diagnostics
+
+Compliance with model assumptions was assessed with a residual analysis for each set of species specific models. Multicollinearity was assessed with performance::check_collinearity, because contrary to the corvif function by @zuur2009 it can also assess multicollinearity for interactions and categorical variables. Cooks distance and leverage were assessed with HLMdiag::cooks.distance and HLMdiag::leverage because more common packages and functions were incompatible with nlme::lme-objects.
+
+
+## Model selection
+
+For efficient scripting and comparison of results I used the packages tidyverse, broom.mixed and GGally to run and compare the models. The function ggeffects::ggpredict was used to computes marginal means and adjusted predicted values for the response variables. Models that met all diagnostic criteria were compared using the cAIC, RMSE, R^2^ marginal and R^2^ conditional.
